@@ -38,13 +38,16 @@ spawned as a separate process (so its detector never slows down this
 script's own loop), watches the ORIGINAL camera stream (not the warped
 board crop, which crops/distorts a hand reaching in from off to the
 side) for a hand/arm and shares back its box over a few blocks of
-shared memory; a box is only acted on when it actually overlaps the
-tracked board quad (some rummaging elsewhere in the room shouldn't
-pause the game), in which case the move-confirmation counter is held
-at zero exactly like fresh motion. If that process is unavailable
-(missing dependency, failed to start) this script just falls back to
-motion-only gating. Its own "Hand watch" window shows the raw,
-unfiltered detection for debugging.
+shared memory. The hand signal only says WHEN something might be
+happening, not WHERE: ANY detected hand holds the move-confirmation
+counter at zero exactly like fresh motion, wherever in the frame it
+is -- requiring it to overlap the tracked board quad was tried and
+dropped, since that just adds a coordinate mapping that can itself go
+wrong for little real benefit (a hand shows up near the board almost
+by definition while a game is in progress). If the detector process is
+unavailable (missing dependency, failed to start) this script just
+falls back to motion-only gating. Its own "Hand watch" window shows
+the raw detection for debugging.
 
 The only appearance analysis left is one-shot, when S is pressed on the
 starting position: the 32 empty middle squares vs the 32 occupied ones
@@ -136,21 +139,31 @@ ORIENT_MIN_GAP = 4.0     # min empty/occupied separation to trust (gray levels)
 ORIENT_MIN_RATIO = 1.4   # occupied score must be at least this x the empty one
 MIN_COLOR_GAP = 12.0     # min brightness gap between the two armies
 
-INNER_FRACTION = 0.6     # central part of the square used everywhere
+INNER_FRACTION = 0.5     # central part of the square used everywhere --
+                         # smaller than it looks like it needs to be:
+                         # shrinking it is what gives sample_boxes() more
+                         # room to shift the window away from a
+                         # steeply-foreshortened neighbour (see below)
 SQUARE = (TEMPLATE_SIZE - 2 * TEMPLATE_MARGIN) / GRID_N
 
 # Side-view overhang: seen from a low camera a piece covers its own
 # square AND spills onto the next one away from the camera, so a single
-# move lights up extra squares (and can mimic a shorter legal move).
-# Three defenses, all fading out by themselves for an overhead camera:
+# move lights up extra squares (and can mimic a shorter legal move). At
+# a steep enough angle this happens even for short pieces (pawns) on
+# whichever board axis ends up most foreshortened -- e.g. adjacent
+# FILES if the armies face each other left/right in the rectified
+# view, since a small pixel-level misalignment there is a much bigger
+# fraction of that axis's (visually compressed) square. Three defenses,
+# all fading out by themselves for an overhead camera:
 #  - each square is scored on a window shifted away from the camera, so
 #    the spill of the camera-ward neighbour falls outside it;
 #  - squares lying right behind a piece of the tracked position (its
 #    "spill shadow") have their evidence discounted;
 #  - a move is committed only when no unrelated reading is nearly as
-#    strong, otherwise the script waits for a cleaner look.
+#    strong, otherwise the script waits for a cleaner look (or Y
+#    commits the best guess by hand).
 LEAN_REF = 0.12          # perspective strength of a "full" side view
-SHADOW_FACTOR = 0.5      # score multiplier for spill-shadow squares
+SHADOW_FACTOR = 0.35     # score multiplier for spill-shadow squares
 SHADOW_MIN_SHIFT = 3.0   # window shift (px) that activates the shadows
 MARGIN = 1.3             # best reading must beat disjoint rivals by this
 
@@ -161,11 +174,11 @@ ALIGN_MAX = 4.0          # trustable re-alignment (px); beyond = moved
 
 # Hand/arm detection, offloaded to hand_watch.py (see that script and
 # the module docstring above): a resting arm is treated exactly like
-# fresh motion, resetting the move-confirmation counter. Detection runs
-# on the ORIGINAL camera frame (resized to a fixed canvas), not the
-# rectified board crop, so a box comes back in that canvas's
-# coordinates and is only "present" once mapped back to frame
-# coordinates and checked against the tracked board quad.
+# fresh motion, resetting the move-confirmation counter -- wherever in
+# the frame it is, this is a WHEN signal, not a WHERE one. Detection
+# runs on the ORIGINAL camera frame (resized to a fixed canvas), not
+# the rectified board crop, so a box comes back in that canvas's
+# coordinates and is only scaled back to frame coordinates for display.
 HAND_PRESENT_THRESH = 0.2   # detector score that counts as "hand there"
 HAND_STALE_S = 1.0          # no fresh result for this long: ignore it
 HAND_COLOR = (255, 0, 255)
@@ -367,19 +380,6 @@ class HandWatcher:
 def scale_box(box, sx, sy):
     x0, y0, x1, y1 = box
     return (x0 * sx, y0 * sy, x1 * sx, y1 * sy)
-
-
-def box_over_board(box, corners):
-    """Whether a hand box (in the SAME pixel coordinates as `corners`,
-    i.e. the original camera frame) actually touches the tracked board
-    quad: checked at the box's center and its 4 corners, so a hand
-    reaching in from outside counts as soon as any part of it (not
-    necessarily the centroid) is over the board."""
-    x0, y0, x1, y1 = box
-    pts = [((x0 + x1) / 2, (y0 + y1) / 2),
-           (x0, y0), (x1, y0), (x1, y1), (x0, y1)]
-    poly = corners.astype(np.float32)
-    return any(cv2.pointPolygonTest(poly, pt, False) >= 0 for pt in pts)
 
 
 def draw_hand_box(img, box):
@@ -715,14 +715,16 @@ def main():
             corners, track_status = tracker.update(frame)
 
             hot, labels = [], None
-            hand_present, hand_box = False, None
-            if hand_detected:
-                sx = frame.shape[1] / hw.FRAME_SHAPE[1]
-                sy = frame.shape[0] / hw.FRAME_SHAPE[0]
-                box_in_frame = scale_box(hand_box_raw, sx, sy)
-                if corners is not None and box_over_board(box_in_frame,
-                                                          corners):
-                    hand_present, hand_box = True, box_in_frame
+            # The hand signal only says WHEN something might be
+            # happening (gate move confirmation), not WHERE -- any
+            # detected hand counts, wherever in the frame it is; being
+            # this permissive is deliberate; requiring it to overlap
+            # the tracked board quad added a coordinate mapping that
+            # could itself go wrong for no real benefit here.
+            hand_present = hand_detected
+            hand_box = (scale_box(hand_box_raw, frame.shape[1] / hw.FRAME_SHAPE[1],
+                                  frame.shape[0] / hw.FRAME_SHAPE[0])
+                       if hand_detected else None)
             game_status = ""
             if corners is None:
                 # No board this frame: the game state survives, the image
