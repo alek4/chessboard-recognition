@@ -32,6 +32,15 @@ several evaluations once the motion stopped: an arm resting over the
 board does not produce a persistent legal reading. The last confirmed
 move is highlighted on both views (yellow = from, green = to).
 
+An arm can rest quasi-still over the board for a moment while placing
+a piece -- still enough to slip past the motion gate above. hand_watch.py,
+spawned as a separate process (so its detector never slows down this
+script's own loop), watches the rectified board for a hand/arm and
+shares back a presence score over a few blocks of shared memory; while
+a hand is seen, the move-confirmation counter is held at zero exactly
+like fresh motion. If that process is unavailable (missing dependency,
+failed to start) this script just falls back to motion-only gating.
+
 The only appearance analysis left is one-shot, when S is pressed on the
 starting position: the 32 empty middle squares vs the 32 occupied ones
 reveal along which axis the armies face each other and the piece
@@ -59,13 +68,18 @@ Keys: s = calibrate on the starting position, u = undo last move,
 f = mirror the files (before the first move), q = quit.
 """
 
+import subprocess
 import sys
+import time
 from collections import deque
+from multiprocessing import shared_memory
+from pathlib import Path
 
 import chess
 import cv2
 import numpy as np
 
+import hand_watch as hw
 from camera import open_camera
 from green_corners import (GRID_N, TEMPLATE_MARGIN, TEMPLATE_SIZE,
                            BoardTracker, board_homography, grid_ticks,
@@ -118,6 +132,13 @@ MARGIN = 1.3             # best reading must beat disjoint rivals by this
 # diff: frames are re-aligned to the reference by phase correlation
 # before scoring, and evaluation waits for the tracker's position LOCK.
 ALIGN_MAX = 4.0          # trustable re-alignment (px); beyond = moved
+
+# Hand/arm detection, offloaded to hand_watch.py (see that script and
+# the module docstring above): a resting arm is treated exactly like
+# fresh motion, resetting the move-confirmation counter.
+HAND_PRESENT_THRESH = 0.2   # detector score that counts as "hand there"
+HAND_STALE_S = 1.0          # no fresh result for this long: ignore it
+HAND_COLOR = (255, 0, 255)
 
 WIN = "Chess game"
 WIN_BOARD = "Rectified board"
@@ -213,6 +234,120 @@ def align_to(g, reference):
     h, w = g.shape
     return cv2.warpAffine(g, M, (w, h),
                           borderMode=cv2.BORDER_REPLICATE), off
+
+
+# --------------------------------------------------------- hand watcher
+
+
+class HandWatcher:
+    """Drives hand_watch.py -- a separate process -- over shared memory:
+    this script writes each rectified frame in, that script writes a
+    hand/arm presence score back, and neither blocks the other. Any
+    failure (missing dependency, spawn error) just disables the extra
+    signal: push() then reports "no hand, stale" forever and the
+    caller keeps working from motion alone, same as before this
+    existed."""
+
+    def __init__(self):
+        self.available = False
+        self.frame_arr = self.meta_arr = self.result_arr = None
+        self.frame_id = 0
+        self.last_result_id = 0
+        self.last_result_time = 0.0
+        self.ever_seen = False   # a real result has arrived at least once
+        self._shms = []
+        self.proc = None
+
+    def _fresh_shm(self, name, size):
+        """Creates a shared-memory block, clearing out a stale one left
+        behind by a previous run that did not shut down cleanly."""
+        try:
+            shm = shared_memory.SharedMemory(name=name, create=True,
+                                             size=size)
+        except FileExistsError:
+            stale = shared_memory.SharedMemory(name=name)
+            stale.close()
+            stale.unlink()
+            shm = shared_memory.SharedMemory(name=name, create=True,
+                                             size=size)
+        self._shms.append(shm)
+        return shm
+
+    def start(self):
+        try:
+            shm_f = self._fresh_shm(hw.SHM_FRAME,
+                                    int(np.prod(hw.FRAME_SHAPE)))
+            shm_m = self._fresh_shm(hw.SHM_META, hw.META_LEN * 8)
+            shm_r = self._fresh_shm(hw.SHM_RESULT, hw.RESULT_LEN * 8)
+            self.frame_arr = np.ndarray(hw.FRAME_SHAPE, dtype=np.uint8,
+                                        buffer=shm_f.buf)
+            self.meta_arr = np.ndarray((hw.META_LEN,), dtype=np.int64,
+                                       buffer=shm_m.buf)
+            self.result_arr = np.ndarray((hw.RESULT_LEN,), dtype=np.float64,
+                                         buffer=shm_r.buf)
+            self.meta_arr[:] = 0
+            self.result_arr[:] = 0
+            script = Path(__file__).with_name("hand_watch.py")
+            self.proc = subprocess.Popen([sys.executable, str(script)])
+            self.last_result_time = time.time()
+            self.available = True
+        except Exception as e:
+            print("Hand detector unavailable, using motion-only gating:", e)
+            self.available = False
+
+    def push(self, rect):
+        """Shares the latest rectified frame and returns (hand_present,
+        box, stale) for it -- box is in the same (template) pixel
+        coordinates as `rect`."""
+        if not self.available:
+            return False, None, True
+        self.frame_id += 1
+        self.frame_arr[:] = rect
+        self.meta_arr[0] = self.frame_id
+        rid, score, x0, y0, x1, y1 = self.result_arr.tolist()
+        now = time.time()
+        if rid != self.last_result_id:
+            self.last_result_id = rid
+            self.last_result_time = now
+            self.ever_seen = True
+        stale = (not self.ever_seen) or (now - self.last_result_time
+                                         > HAND_STALE_S)
+        present = (not stale) and score >= HAND_PRESENT_THRESH
+        return present, ((x0, y0, x1, y1) if present else None), stale
+
+    def stop(self):
+        if self.proc is not None:
+            if self.meta_arr is not None:
+                self.meta_arr[1] = 1  # ask hand_watch.py to exit cleanly
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        for shm in self._shms:
+            shm.close()
+            try:
+                shm.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def draw_hand_box(view, box):
+    if box is None:
+        return
+    x0, y0, x1, y1 = map(int, box)
+    cv2.rectangle(view, (x0, y0), (x1, y1), HAND_COLOR, 2)
+    cv2.putText(view, "hand", (x0, max(0, y0 - 6)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, HAND_COLOR, 2)
+
+
+def draw_hand_box_frame(frame, H, box):
+    if box is None:
+        return
+    x0, y0, x1, y1 = box
+    quad = np.float32([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+    poly = cv2.perspectiveTransform(quad.reshape(-1, 1, 2), H)
+    cv2.polylines(frame, [poly.astype(np.int32)], True, HAND_COLOR, 2)
 
 
 # ------------------------------------------------- one-shot orientation
@@ -470,210 +605,222 @@ def main():
     pending_move, pending_count = None, 0  # move awaiting confirmation
     last_hl = []                          # last-move highlight squares
     inv_map = None                        # chess.Square -> template (r, c)
+    hand = HandWatcher()
+    hand.start()
 
     cv2.namedWindow(WIN)
     cv2.setMouseCallback(WIN, tracker.on_mouse)
 
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            break
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
 
-        corners, track_status = tracker.update(frame)
+            corners, track_status = tracker.update(frame)
 
-        hot, labels = [], None
-        game_status = ""
-        if corners is None:
-            # No board this frame: the game state survives, the image
-            # pipeline restarts when the tracker re-acquires.
-            prev_gray, stable = None, 0
-            recent.clear()
-            if cal_shots is not None:
-                cal_shots = None
-                game_status = "calibration aborted: board lost"
-        else:
-            rect = rectify_to_template(frame, corners)
-            g = prep(rect)
-            # Scoring windows follow the camera viewpoint (recomputed
-            # only when the tracked corners actually move, reported only
-            # when the shift changes appreciably).
-            if boxes_key is None or np.abs(corners - boxes_key).max() > 0.5:
-                boxes, box_shift = sample_boxes(corners)
-                boxes_key = corners.copy()
-                if np.linalg.norm(box_shift - printed_shift) > 2.0:
-                    printed_shift = box_shift.copy()
-                    print(f"Overhang compensation: scoring windows shifted "
-                          f"({box_shift[0]:+.0f}, {box_shift[1]:+.0f}) px")
-
-            if cal_shots is not None:
-                # -------------------- calibration -----------------------
-                cal_shots.append(rect)
-                game_status = (f"calibrating {len(cal_shots)}/{CAL_FRAMES}: "
-                               "keep everything still")
-                if len(cal_shots) >= CAL_FRAMES:
-                    median = np.median(np.stack(cal_shots),
-                                       axis=0).astype(np.uint8)
-                    transposed, wab, err = detect_orientation(median)
-                    if err:
-                        print("Calibration failed:", err)
-                        note = err
-                    else:
-                        orient = (transposed, wab)
-                        sqmap = square_map(transposed, wab, mirrored)
-                        inv_map = {sq: rc for rc, sq in sqmap.items()}
-                        last_hl = []
-                        pending_move, pending_count = None, 0
-                        game = chess.Board()
-                        reference = prep(median)
-                        # Noise floor -> thresholds: the position did not
-                        # change during calibration, so any diff is noise.
-                        grays = [prep(s) for s in cal_shots]
-                        noise = np.concatenate(
-                            [square_scores(x, reference, boxes).ravel()
-                             for x in grays[-5:]])
-                        change_thresh = max(CHANGE_THRESH,
-                                            float(np.percentile(noise, 99))
-                                            * 3.0)
-                        inst = [np.abs(a[PLAY_AREA] - b[PLAY_AREA]).mean()
-                                for a, b in zip(grays, grays[1:])]
-                        motion_eps = max(MOTION_EPS,
-                                         float(np.percentile(inst, 95)) * 3.0)
-                        undo.clear()
-                        last_move, note = "", ""
-                        prev_gray, stable = None, 0
-                        recent.clear()
-                        side = {(False, True): "bottom", (False, False): "top",
-                                (True, True): "right", (True, False): "left"}[
-                                    (transposed, wab)]
-                        print(f"Calibrated: white plays from the {side} of "
-                              f"the rectified view | change>{change_thresh:.1f}"
-                              f" motion>{motion_eps:.1f}")
+            hot, labels = [], None
+            hand_present, hand_box = False, None
+            game_status = ""
+            if corners is None:
+                # No board this frame: the game state survives, the image
+                # pipeline restarts when the tracker re-acquires.
+                prev_gray, stable = None, 0
+                recent.clear()
+                if cal_shots is not None:
                     cal_shots = None
+                    game_status = "calibration aborted: board lost"
+            else:
+                rect = rectify_to_template(frame, corners)
+                g = prep(rect)
+                hand_present, hand_box, _ = hand.push(rect)
+                # Scoring windows follow the camera viewpoint (recomputed
+                # only when the tracked corners actually move, reported only
+                # when the shift changes appreciably).
+                if boxes_key is None or np.abs(corners - boxes_key).max() > 0.5:
+                    boxes, box_shift = sample_boxes(corners)
+                    boxes_key = corners.copy()
+                    if np.linalg.norm(box_shift - printed_shift) > 2.0:
+                        printed_shift = box_shift.copy()
+                        print(f"Overhang compensation: scoring windows shifted "
+                              f"({box_shift[0]:+.0f}, {box_shift[1]:+.0f}) px")
 
-            elif game is not None:
-                # ------------------- move detection ---------------------
-                if prev_gray is not None:
-                    inst = np.abs(g[PLAY_AREA] - prev_gray[PLAY_AREA]).mean()
-                    if inst > motion_eps:
-                        stable = 0
-                        recent.clear()
-                        # Confirmations must all come AFTER the hand left.
-                        pending_move, pending_count = None, 0
-                    else:
-                        stable += 1
-                        recent.append(g)
-                prev_gray = g
-
-                # With the automatic LOCK on, moves are evaluated only
-                # while the tracker holds a frozen position: a swimming
-                # rectification lights up spurious squares everywhere.
-                settled = (tracker.locked_corners is not None
-                           or not tracker.lock_enabled)
-                if (settled and stable >= STABLE_FRAMES
-                        and reference is not None):
-                    ga, off = align_to(g, reference)
-                    if ga is None:
-                        note = f"view off by {off:.1f}px"
-                        ga = g
-                        scores = None
-                    else:
-                        scores = square_scores(ga, reference, boxes)
-                    hot = ([] if scores is None else
-                           [(r, c) for r in range(8) for c in range(8)
-                            if scores[r, c] >= change_thresh])
-                    if len(hot) > MAX_HOT:
-                        note = f"{len(hot)} squares changed (hand?)"
-                        pending_move, pending_count = None, 0
-                    elif hot:
-                        sq_score = {sqmap[rc]: float(scores[rc])
-                                    for rc in sqmap}
-                        shadows = shadow_squares(game, sqmap, box_shift)
-                        move, sc, why = find_move(game, sq_score,
-                                                  change_thresh, shadows)
-                        if move is None:
-                            note = why
-                            pending_move, pending_count = None, 0
-                        elif move != pending_move:
-                            pending_move, pending_count = move, 1
-                            note = (f"confirming {game.san(move)} "
-                                    f"(1/{CONFIRM_FRAMES})")
-                        elif pending_count + 1 < CONFIRM_FRAMES:
-                            pending_count += 1
-                            note = (f"confirming {game.san(move)} "
-                                    f"({pending_count}/{CONFIRM_FRAMES})")
+                if cal_shots is not None:
+                    # -------------------- calibration -----------------------
+                    cal_shots.append(rect)
+                    game_status = (f"calibrating {len(cal_shots)}/{CAL_FRAMES}: "
+                                   "keep everything still")
+                    if len(cal_shots) >= CAL_FRAMES:
+                        median = np.median(np.stack(cal_shots),
+                                           axis=0).astype(np.uint8)
+                        transposed, wab, err = detect_orientation(median)
+                        if err:
+                            print("Calibration failed:", err)
+                            note = err
                         else:
-                            undo.append((game.copy(), reference))
-                            san = game.san(move)
-                            n = game.fullmove_number
-                            dots = "." if game.turn else "..."
-                            last_move = f"{n}{dots}{san}"
-                            last_hl = [(inv_map[move.from_square], "from"),
-                                       (inv_map[move.to_square], "to")]
-                            game.push(move)
-                            reference = np.median(np.stack(recent), axis=0) \
-                                if recent else g
+                            orient = (transposed, wab)
+                            sqmap = square_map(transposed, wab, mirrored)
+                            inv_map = {sq: rc for rc, sq in sqmap.items()}
+                            last_hl = []
+                            pending_move, pending_count = None, 0
+                            game = chess.Board()
+                            reference = prep(median)
+                            # Noise floor -> thresholds: the position did not
+                            # change during calibration, so any diff is noise.
+                            grays = [prep(s) for s in cal_shots]
+                            noise = np.concatenate(
+                                [square_scores(x, reference, boxes).ravel()
+                                 for x in grays[-5:]])
+                            change_thresh = max(CHANGE_THRESH,
+                                                float(np.percentile(noise, 99))
+                                                * 3.0)
+                            inst = [np.abs(a[PLAY_AREA] - b[PLAY_AREA]).mean()
+                                    for a, b in zip(grays, grays[1:])]
+                            motion_eps = max(MOTION_EPS,
+                                             float(np.percentile(inst, 95)) * 3.0)
+                            undo.clear()
+                            last_move, note = "", ""
+                            prev_gray, stable = None, 0
+                            recent.clear()
+                            side = {(False, True): "bottom", (False, False): "top",
+                                    (True, True): "right", (True, False): "left"}[
+                                        (transposed, wab)]
+                            print(f"Calibrated: white plays from the {side} of "
+                                  f"the rectified view | change>{change_thresh:.1f}"
+                                  f" motion>{motion_eps:.1f}")
+                        cal_shots = None
+
+                elif game is not None:
+                    # ------------------- move detection ---------------------
+                    if prev_gray is not None:
+                        inst = np.abs(g[PLAY_AREA] - prev_gray[PLAY_AREA]).mean()
+                        if inst > motion_eps or hand_present:
                             stable = 0
                             recent.clear()
+                            # Confirmations must all come AFTER the hand left.
                             pending_move, pending_count = None, 0
-                            note = ""
-                            print("Move:", last_move, f"(score {sc:.1f})")
+                        else:
+                            stable += 1
+                            recent.append(g)
+                    prev_gray = g
 
-                moving = ("..." if stable < STABLE_FRAMES
-                          else "still" if settled else "waiting for lock")
-                turn = "white" if game.turn else "black"
-                game_status = f"{turn} to move | {moving}"
-                if last_move:
-                    game_status += f" | last: {last_move}"
-                if note:
-                    game_status += f" | {note}"
-                if game.is_game_over():
-                    game_status = f"game over ({game.result()})"
-                labels = piece_labels(game, sqmap)
+                    # With the automatic LOCK on, moves are evaluated only
+                    # while the tracker holds a frozen position: a swimming
+                    # rectification lights up spurious squares everywhere.
+                    settled = (tracker.locked_corners is not None
+                               or not tracker.lock_enabled)
+                    if (settled and stable >= STABLE_FRAMES
+                            and reference is not None):
+                        ga, off = align_to(g, reference)
+                        if ga is None:
+                            note = f"view off by {off:.1f}px"
+                            ga = g
+                            scores = None
+                        else:
+                            scores = square_scores(ga, reference, boxes)
+                        hot = ([] if scores is None else
+                               [(r, c) for r in range(8) for c in range(8)
+                                if scores[r, c] >= change_thresh])
+                        if len(hot) > MAX_HOT:
+                            note = f"{len(hot)} squares changed (hand?)"
+                            pending_move, pending_count = None, 0
+                        elif hot:
+                            sq_score = {sqmap[rc]: float(scores[rc])
+                                        for rc in sqmap}
+                            shadows = shadow_squares(game, sqmap, box_shift)
+                            move, sc, why = find_move(game, sq_score,
+                                                      change_thresh, shadows)
+                            if move is None:
+                                note = why
+                                pending_move, pending_count = None, 0
+                            elif move != pending_move:
+                                pending_move, pending_count = move, 1
+                                note = (f"confirming {game.san(move)} "
+                                        f"(1/{CONFIRM_FRAMES})")
+                            elif pending_count + 1 < CONFIRM_FRAMES:
+                                pending_count += 1
+                                note = (f"confirming {game.san(move)} "
+                                        f"({pending_count}/{CONFIRM_FRAMES})")
+                            else:
+                                undo.append((game.copy(), reference))
+                                san = game.san(move)
+                                n = game.fullmove_number
+                                dots = "." if game.turn else "..."
+                                last_move = f"{n}{dots}{san}"
+                                last_hl = [(inv_map[move.from_square], "from"),
+                                           (inv_map[move.to_square], "to")]
+                                game.push(move)
+                                reference = np.median(np.stack(recent), axis=0) \
+                                    if recent else g
+                                stable = 0
+                                recent.clear()
+                                pending_move, pending_count = None, 0
+                                note = ""
+                                print("Move:", last_move, f"(score {sc:.1f})")
 
-            else:
-                game_status = ("set up the START position and press S")
+                    moving = ("..." if stable < STABLE_FRAMES
+                              else "still" if settled else "waiting for lock")
+                    turn = "white" if game.turn else "black"
+                    game_status = f"{turn} to move | {moving}"
+                    if last_move:
+                        game_status += f" | last: {last_move}"
+                    if note:
+                        game_status += f" | {note}"
+                    if game.is_game_over():
+                        game_status = f"game over ({game.result()})"
+                    labels = piece_labels(game, sqmap)
 
-            view = rect.copy()
-            draw_board_view(view, labels, hot, boxes, last_hl)
-            cv2.imshow(WIN_BOARD, view)
-            if labels or last_hl:
-                H = board_homography(corners)
-                fill_squares_frame(frame, H, last_hl)
-                if labels:
-                    pts = cv2.perspectiveTransform(
-                        CENTERS.reshape(-1, 1, 2), H).reshape(GRID_N,
-                                                              GRID_N, 2)
-                    for (r, c), text in labels.items():
-                        put_label(frame, text, pts[r, c], text[0])
+                else:
+                    game_status = ("set up the START position and press S")
 
-        cv2.putText(frame, track_status, (10, 25),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-        if game_status:
-            cv2.putText(frame, game_status, (10, 52),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (180, 255, 180), 2)
-        cv2.imshow(WIN, frame)
+                if hand_present:
+                    game_status += " | hand over board"
 
-        key = cv2.waitKey(1) & 0xFF
-        if key == ord("q"):
-            break
-        if key == ord("s") and corners is not None and cal_shots is None:
-            cal_shots = []
-        elif key == ord("u") and undo:
-            game, reference = undo.pop()
-            stable = 0
-            recent.clear()
-            pending_move, pending_count = None, 0
-            last_hl = []
-            last_move = "undone"
-            print("Last move undone")
-        elif key == ord("f") and game is not None and not game.move_stack:
-            mirrored = not mirrored
-            sqmap = square_map(*orient, mirrored)
-            inv_map = {sq: rc for rc, sq in sqmap.items()}
-            print("Files mirrored (K/Q swapped)")
+                view = rect.copy()
+                draw_board_view(view, labels, hot, boxes, last_hl)
+                draw_hand_box(view, hand_box)
+                cv2.imshow(WIN_BOARD, view)
+                if labels or last_hl or hand_box:
+                    H = board_homography(corners)
+                    fill_squares_frame(frame, H, last_hl)
+                    draw_hand_box_frame(frame, H, hand_box)
+                    if labels:
+                        pts = cv2.perspectiveTransform(
+                            CENTERS.reshape(-1, 1, 2), H).reshape(GRID_N,
+                                                                  GRID_N, 2)
+                        for (r, c), text in labels.items():
+                            put_label(frame, text, pts[r, c], text[0])
 
-    cap.release()
-    cv2.destroyAllWindows()
+            cv2.putText(frame, track_status, (10, 25),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+            if game_status:
+                cv2.putText(frame, game_status, (10, 52),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (180, 255, 180), 2)
+            cv2.imshow(WIN, frame)
+
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q"):
+                break
+            if key == ord("s") and corners is not None and cal_shots is None:
+                cal_shots = []
+            elif key == ord("u") and undo:
+                game, reference = undo.pop()
+                stable = 0
+                recent.clear()
+                pending_move, pending_count = None, 0
+                last_hl = []
+                last_move = "undone"
+                print("Last move undone")
+            elif key == ord("f") and game is not None and not game.move_stack:
+                mirrored = not mirrored
+                sqmap = square_map(*orient, mirrored)
+                inv_map = {sq: rc for rc, sq in sqmap.items()}
+                print("Files mirrored (K/Q swapped)")
+
+    finally:
+        hand.stop()
+        cap.release()
+        cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":

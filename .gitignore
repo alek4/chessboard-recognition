@@ -1,3 +1,7 @@
 .venv/
 __pycache__/
 .claude/
+
+# YOLO-World weights used by hand_watch.py (downloaded on first run)
+*.pt
+weights/
