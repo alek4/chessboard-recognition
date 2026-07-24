@@ -76,9 +76,18 @@ mirrored), T swaps which axis the armies face each other on, W swaps
 which side is white. U undoes the last detected move (also restoring
 its reference image) if something was misread later on.
 
-Keys: s = calibrate on the starting position, u = undo last move,
-f = mirror the files, t = swap the armies axis, w = swap white/black
-side (T/W/F only before the first move), q = quit.
+A move that keeps "confirming" without reaching CONFIRM_FRAMES, or
+that gets rejected as "ambiguous: X vs Y", still has a best guess
+behind it -- the safety margin just isn't fully satisfied (typically a
+camera angle where a tall piece's overhang gives a second reading
+almost as strong as the real move). Watching the board yourself
+resolves that instantly, so Y commits that best guess right away
+instead of waiting for a cleaner read that may never come.
+
+Keys: s = calibrate on the starting position, y = confirm the best
+guess now, u = undo last move, f = mirror the files, t = swap the
+armies axis, w = swap white/black side (T/W/F only before the first
+move), q = quit.
 """
 
 import subprocess
@@ -516,7 +525,14 @@ def find_move(board, sq_score, thresh, shadows=frozenset()):
     to its own rook move, whose two squares changed just as much --
     then the higher min-score. A DISJOINT runner-up nearly as strong
     means the diff supports two unrelated readings (spill, alignment
-    noise): better to wait than to guess. Returns (move, score, why)."""
+    noise): better to wait than to guess.
+
+    Returns (move, score, why, guess): move is None whenever the read
+    isn't trustworthy enough to auto-commit (no candidate, or an
+    ambiguous one), but `guess` still carries the best-scoring
+    candidate whenever there is one, so the caller can offer it as a
+    manual "commit anyway" option (Y) instead of being stuck waiting
+    for a cleaner read that may never come at this camera angle."""
     cands = []
     for m in board.legal_moves:
         if m.promotion and m.promotion != chess.QUEEN:
@@ -530,14 +546,14 @@ def find_move(board, sq_score, thresh, shadows=frozenset()):
             # share their weakest square (e.g. the same from-square).
             cands.append((len(sqs), score, sum(discounted), m, sqs))
     if not cands:
-        return None, 0.0, "no legal move fits the changed squares"
+        return None, 0.0, "no legal move fits the changed squares", None
     cands.sort(key=lambda t: (t[0], t[1], t[2]), reverse=True)
     _, score, _, move, sqs = cands[0]
     for _, s2, _, m2, sq2 in cands[1:]:
         if sqs.isdisjoint(sq2) and score < MARGIN * s2:
             return None, score, (f"ambiguous: {board.san(move)} vs "
-                                 f"{board.san(m2)}")
-    return move, score, ""
+                                 f"{board.san(m2)}"), move
+    return move, score, "", move
 
 
 # ------------------------------------------------------------------ drawing
@@ -652,8 +668,32 @@ def main():
     pending_move, pending_count = None, 0  # move awaiting confirmation
     last_hl = []                          # last-move highlight squares
     inv_map = None                        # chess.Square -> template (r, c)
+    candidate = None                      # (move, score) offered for Y
     hand = HandWatcher()
     hand.start()
+
+    def commit(move, sc):
+        """Applies `move` right now: shared by the automatic
+        confirmation path and the manual Y override, so pressing Y
+        early or on an ambiguous read behaves exactly like a normal
+        confirmed move."""
+        nonlocal reference, last_move, last_hl, stable, pending_move
+        nonlocal pending_count, note, candidate
+        undo.append((game.copy(), reference))
+        san = game.san(move)
+        n = game.fullmove_number
+        dots = "." if game.turn else "..."
+        last_move = f"{n}{dots}{san}"
+        last_hl = [(inv_map[move.from_square], "from"),
+                   (inv_map[move.to_square], "to")]
+        game.push(move)
+        reference = np.median(np.stack(recent), axis=0) if recent else g
+        stable = 0
+        recent.clear()
+        pending_move, pending_count = None, 0
+        candidate = None
+        note = ""
+        print("Move:", last_move, f"(score {sc:.1f})")
 
     cv2.namedWindow(WIN)
     cv2.setMouseCallback(WIN, tracker.on_mouse)
@@ -689,6 +729,7 @@ def main():
                 # pipeline restarts when the tracker re-acquires.
                 prev_gray, stable = None, 0
                 recent.clear()
+                candidate = None
                 if cal_shots is not None:
                     cal_shots = None
                     game_status = "calibration aborted: board lost"
@@ -726,6 +767,7 @@ def main():
                         inv_map = {sq: rc for rc, sq in sqmap.items()}
                         last_hl = []
                         pending_move, pending_count = None, 0
+                        candidate = None
                         game = chess.Board()
                         reference = prep(median)
                         # Noise floor -> thresholds: the position did not
@@ -764,6 +806,7 @@ def main():
                             recent.clear()
                             # Confirmations must all come AFTER the hand left.
                             pending_move, pending_count = None, 0
+                            candidate = None
                         else:
                             stable += 1
                             recent.append(g)
@@ -789,39 +832,33 @@ def main():
                         if len(hot) > MAX_HOT:
                             note = f"{len(hot)} squares changed (hand?)"
                             pending_move, pending_count = None, 0
+                            candidate = None
                         elif hot:
                             sq_score = {sqmap[rc]: float(scores[rc])
                                         for rc in sqmap}
                             shadows = shadow_squares(game, sqmap, box_shift)
-                            move, sc, why = find_move(game, sq_score,
-                                                      change_thresh, shadows)
+                            move, sc, why, guess = find_move(
+                                game, sq_score, change_thresh, shadows)
+                            # Whatever the outcome, keep the best guess
+                            # around: Y lets the user commit it by hand
+                            # instead of waiting for a cleaner read that
+                            # may never come at this camera angle.
+                            candidate = (guess, sc) if guess else None
                             if move is None:
-                                note = why
+                                note = why + (" | Y to confirm" if guess
+                                             else "")
                                 pending_move, pending_count = None, 0
                             elif move != pending_move:
                                 pending_move, pending_count = move, 1
                                 note = (f"confirming {game.san(move)} "
-                                        f"(1/{CONFIRM_FRAMES})")
+                                        f"(1/{CONFIRM_FRAMES}, or Y now)")
                             elif pending_count + 1 < CONFIRM_FRAMES:
                                 pending_count += 1
                                 note = (f"confirming {game.san(move)} "
-                                        f"({pending_count}/{CONFIRM_FRAMES})")
+                                        f"({pending_count}/{CONFIRM_FRAMES}"
+                                        ", or Y now)")
                             else:
-                                undo.append((game.copy(), reference))
-                                san = game.san(move)
-                                n = game.fullmove_number
-                                dots = "." if game.turn else "..."
-                                last_move = f"{n}{dots}{san}"
-                                last_hl = [(inv_map[move.from_square], "from"),
-                                           (inv_map[move.to_square], "to")]
-                                game.push(move)
-                                reference = np.median(np.stack(recent), axis=0) \
-                                    if recent else g
-                                stable = 0
-                                recent.clear()
-                                pending_move, pending_count = None, 0
-                                note = ""
-                                print("Move:", last_move, f"(score {sc:.1f})")
+                                commit(move, sc)
 
                     moving = ("..." if stable < STABLE_FRAMES
                               else "still" if settled else "waiting for lock")
@@ -869,11 +906,18 @@ def main():
                 break
             if key == ord("s") and corners is not None and cal_shots is None:
                 cal_shots = []
+            elif key == ord("y") and candidate is not None:
+                # Manual override: commit the best-guess move right
+                # now, whether it was still confirming or rejected as
+                # ambiguous -- the human watching the board is the
+                # final authority.
+                commit(*candidate)
             elif key == ord("u") and undo:
                 game, reference = undo.pop()
                 stable = 0
                 recent.clear()
                 pending_move, pending_count = None, 0
+                candidate = None
                 last_hl = []
                 last_move = "undone"
                 print("Last move undone")
