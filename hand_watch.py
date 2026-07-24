@@ -1,17 +1,25 @@
 """
-Watches the rectified board for a hand/arm and publishes a presence
-score, in its OWN process: chess_pieces.py stays a light, responsive
+Watches the ORIGINAL camera stream for a hand/arm and publishes its
+box, in its OWN process: chess_pieces.py stays a light, responsive
 tracking loop while the one heavy step (an object detector) runs
 elsewhere and never blocks it.
 
+The ORIGINAL frame, not the rectified board crop: a hand reaching in
+from off to the side is cropped and warped by the board rectification,
+which was making it harder to recognize. Whether a detected hand is
+actually relevant (overlapping the board) is for chess_pieces.py to
+decide, since only it knows where the board currently is -- this
+script is a plain "where are the hands in this image" detector with no
+board geometry of its own.
+
 There is no camera here and no sockets: chess_pieces.py owns the
-camera, rectifies each frame, and drops it into a shared-memory block
-together with a frame counter; this script reads whatever is newest,
-scores it, and writes back (processed counter, score, box, wall time)
-into another shared-memory block. If this process is slow, crashes, or
-was never started, chess_pieces.py notices the result has gone stale
-and simply falls back to its own motion-based gating -- the hand
-signal is a bonus, not a dependency.
+camera, resizes each frame to a fixed canvas, and drops it into a
+shared-memory block together with a frame counter; this script reads
+whatever is newest, scores it, and writes back (processed counter,
+score, box) into another shared-memory block. If this process is slow,
+crashes, or was never started, chess_pieces.py notices the result has
+gone stale and simply falls back to its own motion-based gating -- the
+hand signal is a bonus, not a dependency.
 
 Detection is YOLO-World (the same yolov8s-worldv2.pt weights already
 downloaded once in this project): an open-vocabulary detector that
@@ -28,9 +36,10 @@ sense while chess_pieces.py is already up (it waits for the shared
 memory to appear, then gives up).
 
 Opens its own "Hand watch" window showing exactly what it just scored
--- the same crop chess_pieces.py sent it, with the detected box and
-confidence drawn on top when something is found. Being its own process
-this costs chess_pieces.py's own loop nothing.
+-- the resized camera view, with the detected box and confidence drawn
+on top when something is found, UNFILTERED by board relevance (that
+filtering happens in chess_pieces.py, downstream of this). Being its
+own process this costs chess_pieces.py's own loop nothing.
 """
 
 import time
@@ -39,7 +48,10 @@ from multiprocessing import resource_tracker, shared_memory
 import cv2
 import numpy as np
 
-FRAME_SHAPE = (480, 480, 3)   # must match green_corners.TEMPLATE_SIZE
+FRAME_SHAPE = (480, 640, 3)   # fixed detection canvas (H, W, 3); the
+                              # original camera frame is resized into
+                              # this by chess_pieces.py, whatever the
+                              # camera's native resolution is
 SHM_FRAME = "chess_hand_frame"
 SHM_META = "chess_hand_meta"      # int64[2]:   [frame_id, stop]
 SHM_RESULT = "chess_hand_result"  # float64[6]: [frame_id, score, x0,y0,x1,y1]

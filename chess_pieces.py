@@ -35,17 +35,26 @@ move is highlighted on both views (yellow = from, green = to).
 An arm can rest quasi-still over the board for a moment while placing
 a piece -- still enough to slip past the motion gate above. hand_watch.py,
 spawned as a separate process (so its detector never slows down this
-script's own loop), watches the rectified board for a hand/arm and
-shares back a presence score over a few blocks of shared memory; while
-a hand is seen, the move-confirmation counter is held at zero exactly
-like fresh motion. If that process is unavailable (missing dependency,
-failed to start) this script just falls back to motion-only gating.
+script's own loop), watches the ORIGINAL camera stream (not the warped
+board crop, which crops/distorts a hand reaching in from off to the
+side) for a hand/arm and shares back its box over a few blocks of
+shared memory; a box is only acted on when it actually overlaps the
+tracked board quad (some rummaging elsewhere in the room shouldn't
+pause the game), in which case the move-confirmation counter is held
+at zero exactly like fresh motion. If that process is unavailable
+(missing dependency, failed to start) this script just falls back to
+motion-only gating. Its own "Hand watch" window shows the raw,
+unfiltered detection for debugging.
 
 The only appearance analysis left is one-shot, when S is pressed on the
 starting position: the 32 empty middle squares vs the 32 occupied ones
-reveal along which axis the armies face each other and the piece
-brightness reveals which side white plays from. Change-detection
-thresholds are measured from the camera noise during the same capture.
+are used to GUESS along which axis the armies face each other and
+which side white plays from, but this guess never blocks starting the
+game -- what calibration actually needs (the reference image and the
+change-detection thresholds, measured from the camera noise during the
+same capture) does not depend on getting it right. A wrong guess just
+means fixing it by hand afterward with T/W/F (see below) instead of
+redoing the capture.
 
 Seen from a low side camera, a piece spills onto the square behind it
 (away from the camera), lighting up extra squares. The homography
@@ -60,12 +69,16 @@ reference by phase correlation, and with the automatic LOCK enabled
 the moves are evaluated only while the board position is frozen: both
 kill the false diffs that tracking jitter paints on every piece edge.
 
-If the King/Queen labels appear swapped (the camera may see the board
-mirrored), press F before the first move. U undoes the last detected
-move (also restoring its reference image) if something was misread.
+If the piece labels don't match the real board right after calibrating
+(the orientation guess above was wrong), fix it by hand before the
+first move: F mirrors the files (the camera may see the board
+mirrored), T swaps which axis the armies face each other on, W swaps
+which side is white. U undoes the last detected move (also restoring
+its reference image) if something was misread later on.
 
 Keys: s = calibrate on the starting position, u = undo last move,
-f = mirror the files (before the first move), q = quit.
+f = mirror the files, t = swap the armies axis, w = swap white/black
+side (T/W/F only before the first move), q = quit.
 """
 
 import subprocess
@@ -139,7 +152,11 @@ ALIGN_MAX = 4.0          # trustable re-alignment (px); beyond = moved
 
 # Hand/arm detection, offloaded to hand_watch.py (see that script and
 # the module docstring above): a resting arm is treated exactly like
-# fresh motion, resetting the move-confirmation counter.
+# fresh motion, resetting the move-confirmation counter. Detection runs
+# on the ORIGINAL camera frame (resized to a fixed canvas), not the
+# rectified board crop, so a box comes back in that canvas's
+# coordinates and is only "present" once mapped back to frame
+# coordinates and checked against the tracked board quad.
 HAND_PRESENT_THRESH = 0.2   # detector score that counts as "hand there"
 HAND_STALE_S = 1.0          # no fresh result for this long: ignore it
 HAND_COLOR = (255, 0, 255)
@@ -299,14 +316,16 @@ class HandWatcher:
             print("Hand detector unavailable, using motion-only gating:", e)
             self.available = False
 
-    def push(self, rect):
-        """Shares the latest rectified frame and returns (hand_present,
-        box, stale) for it -- box is in the same (template) pixel
-        coordinates as `rect`."""
+    def push(self, detect_frame):
+        """Shares the latest detection-canvas frame (see hw.FRAME_SHAPE)
+        and returns (detected, box, stale) for it -- box is in that
+        SAME canvas's pixel coordinates, not the original camera
+        frame's: whether it's actually relevant (over the board) is for
+        the caller to decide, since only it knows where the board is."""
         if not self.available:
             return False, None, True
         self.frame_id += 1
-        self.frame_arr[:] = rect
+        self.frame_arr[:] = detect_frame
         self.meta_arr[0] = self.frame_id
         rid, score, x0, y0, x1, y1 = self.result_arr.tolist()
         now = time.time()
@@ -316,8 +335,8 @@ class HandWatcher:
             self.ever_seen = True
         stale = (not self.ever_seen) or (now - self.last_result_time
                                          > HAND_STALE_S)
-        present = (not stale) and score >= HAND_PRESENT_THRESH
-        return present, ((x0, y0, x1, y1) if present else None), stale
+        detected = (not stale) and score >= HAND_PRESENT_THRESH
+        return detected, ((x0, y0, x1, y1) if detected else None), stale
 
     def stop(self):
         if self.proc is not None:
@@ -336,22 +355,44 @@ class HandWatcher:
                 pass
 
 
-def draw_hand_box(view, box):
+def scale_box(box, sx, sy):
+    x0, y0, x1, y1 = box
+    return (x0 * sx, y0 * sy, x1 * sx, y1 * sy)
+
+
+def box_over_board(box, corners):
+    """Whether a hand box (in the SAME pixel coordinates as `corners`,
+    i.e. the original camera frame) actually touches the tracked board
+    quad: checked at the box's center and its 4 corners, so a hand
+    reaching in from outside counts as soon as any part of it (not
+    necessarily the centroid) is over the board."""
+    x0, y0, x1, y1 = box
+    pts = [((x0 + x1) / 2, (y0 + y1) / 2),
+           (x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    poly = corners.astype(np.float32)
+    return any(cv2.pointPolygonTest(poly, pt, False) >= 0 for pt in pts)
+
+
+def draw_hand_box(img, box):
+    """Simple axis-aligned rectangle -- box already in `img`'s own
+    pixel coordinates, no warp needed."""
     if box is None:
         return
     x0, y0, x1, y1 = map(int, box)
-    cv2.rectangle(view, (x0, y0), (x1, y1), HAND_COLOR, 2)
-    cv2.putText(view, "hand", (x0, max(0, y0 - 6)),
+    cv2.rectangle(img, (x0, y0), (x1, y1), HAND_COLOR, 2)
+    cv2.putText(img, "hand", (x0, max(0, y0 - 6)),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, HAND_COLOR, 2)
 
 
-def draw_hand_box_frame(frame, H, box):
+def draw_hand_quad(img, H, box):
+    """Same box, warped through H (frame -> template) into whatever
+    quadrilateral it lands on in the rectified debug view."""
     if box is None:
         return
     x0, y0, x1, y1 = box
     quad = np.float32([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
     poly = cv2.perspectiveTransform(quad.reshape(-1, 1, 2), H)
-    cv2.polylines(frame, [poly.astype(np.int32)], True, HAND_COLOR, 2)
+    cv2.polylines(img, [poly.astype(np.int32)], True, HAND_COLOR, 2)
 
 
 # ------------------------------------------------- one-shot orientation
@@ -360,9 +401,12 @@ def draw_hand_box_frame(frame, H, box):
 def detect_orientation(rect):
     """From the STARTING position image: along which template axis the
     armies face each other and which side white plays from. Returns
-    (transposed, white_at_bottom, error): 'bottom' means board rows 6-7,
-    where board coords = template coords transposed when needed so that
-    the rows always run from one army to the other."""
+    (transposed, white_at_bottom, warning): this is a best-effort GUESS
+    used to preset the T/W/F manual toggles -- it never blocks
+    calibration, so a wrong guess just means fixing one of those keys
+    before the first move, not redoing the whole capture. `warning` is
+    non-empty when the image gave a weak signal (worth a second look at
+    the labels), but transposed/white_at_bottom are always usable."""
     gray = prep(rect)
     raw = {(r, c): cv2.resize(gray[INNER[r, c]], (PATCH, PATCH))
            for r in range(8) for c in range(8)}
@@ -383,11 +427,11 @@ def detect_orientation(rect):
         if best is None or hi - lo > best[0]:
             best = (hi - lo, transposed, patches, lo, hi)
     gap, transposed, patches, lo, hi = best
+    warning = ""
     if hi < lo * ORIENT_MIN_RATIO or gap < ORIENT_MIN_GAP:
-        return None, None, (f"empty and occupied squares look alike "
-                            f"(empty<={lo:.1f} occupied>={hi:.1f} gray "
-                            "levels): is the starting position fully in "
-                            "view, and the board evenly lit?")
+        warning = (f"empty and occupied squares look alike "
+                  f"(empty<={lo:.1f} occupied>={hi:.1f} gray levels) -- "
+                  "check the piece labels, fix with T/W/F if needed")
     # Piece brightness by side: the piece silhouette dominates each
     # occupied patch's INNER crop, so its raw mean brightness (no
     # diff/masking needed) already separates a white army from a black
@@ -395,10 +439,11 @@ def detect_orientation(rect):
     levels = {side: float(np.mean([patches[r, c].mean()
                                    for r in rows for c in range(8)]))
              for side, rows in (("top", (0, 1)), ("bottom", (6, 7)))}
-    if abs(levels["top"] - levels["bottom"]) < MIN_COLOR_GAP:
-        return None, None, (f"cannot tell the two armies apart (brightness "
-                            f"{levels['top']:.0f} vs {levels['bottom']:.0f})")
-    return transposed, levels["bottom"] > levels["top"], None
+    if not warning and abs(levels["top"] - levels["bottom"]) < MIN_COLOR_GAP:
+        warning = (f"cannot tell the two armies apart (brightness "
+                  f"{levels['top']:.0f} vs {levels['bottom']:.0f}) -- "
+                  "check the piece labels, fix with T/W/F if needed")
+    return transposed, levels["bottom"] > levels["top"], warning
 
 
 def square_map(transposed, white_at_bottom, mirrored):
@@ -619,10 +664,25 @@ def main():
             if not ok:
                 break
 
+            # Hand detection runs on the ORIGINAL frame, before any
+            # overlay is drawn on it and before we know this frame's
+            # board position -- resized to the detector's fixed canvas,
+            # never mind the camera's native resolution.
+            detect_frame = cv2.resize(frame, (hw.FRAME_SHAPE[1],
+                                              hw.FRAME_SHAPE[0]))
+            hand_detected, hand_box_raw, _ = hand.push(detect_frame)
+
             corners, track_status = tracker.update(frame)
 
             hot, labels = [], None
             hand_present, hand_box = False, None
+            if hand_detected:
+                sx = frame.shape[1] / hw.FRAME_SHAPE[1]
+                sy = frame.shape[0] / hw.FRAME_SHAPE[0]
+                box_in_frame = scale_box(hand_box_raw, sx, sy)
+                if corners is not None and box_over_board(box_in_frame,
+                                                          corners):
+                    hand_present, hand_box = True, box_in_frame
             game_status = ""
             if corners is None:
                 # No board this frame: the game state survives, the image
@@ -635,7 +695,6 @@ def main():
             else:
                 rect = rectify_to_template(frame, corners)
                 g = prep(rect)
-                hand_present, hand_box, _ = hand.push(rect)
                 # Scoring windows follow the camera viewpoint (recomputed
                 # only when the tracked corners actually move, reported only
                 # when the shift changes appreciably).
@@ -655,41 +714,45 @@ def main():
                     if len(cal_shots) >= CAL_FRAMES:
                         median = np.median(np.stack(cal_shots),
                                            axis=0).astype(np.uint8)
-                        transposed, wab, err = detect_orientation(median)
-                        if err:
-                            print("Calibration failed:", err)
-                            note = err
-                        else:
-                            orient = (transposed, wab)
-                            sqmap = square_map(transposed, wab, mirrored)
-                            inv_map = {sq: rc for rc, sq in sqmap.items()}
-                            last_hl = []
-                            pending_move, pending_count = None, 0
-                            game = chess.Board()
-                            reference = prep(median)
-                            # Noise floor -> thresholds: the position did not
-                            # change during calibration, so any diff is noise.
-                            grays = [prep(s) for s in cal_shots]
-                            noise = np.concatenate(
-                                [square_scores(x, reference, boxes).ravel()
-                                 for x in grays[-5:]])
-                            change_thresh = max(CHANGE_THRESH,
-                                                float(np.percentile(noise, 99))
-                                                * 3.0)
-                            inst = [np.abs(a[PLAY_AREA] - b[PLAY_AREA]).mean()
-                                    for a, b in zip(grays, grays[1:])]
-                            motion_eps = max(MOTION_EPS,
-                                             float(np.percentile(inst, 95)) * 3.0)
-                            undo.clear()
-                            last_move, note = "", ""
-                            prev_gray, stable = None, 0
-                            recent.clear()
-                            side = {(False, True): "bottom", (False, False): "top",
-                                    (True, True): "right", (True, False): "left"}[
-                                        (transposed, wab)]
-                            print(f"Calibrated: white plays from the {side} of "
-                                  f"the rectified view | change>{change_thresh:.1f}"
-                                  f" motion>{motion_eps:.1f}")
+                        # Orientation is a best-effort GUESS (used to
+                        # preset the T/W/F toggles) and never blocks
+                        # starting the game: the reference image and
+                        # noise thresholds below are what actually
+                        # matter for move detection, and don't depend
+                        # on guessing the starting position right.
+                        transposed, wab, warning = detect_orientation(median)
+                        orient = (transposed, wab)
+                        sqmap = square_map(transposed, wab, mirrored)
+                        inv_map = {sq: rc for rc, sq in sqmap.items()}
+                        last_hl = []
+                        pending_move, pending_count = None, 0
+                        game = chess.Board()
+                        reference = prep(median)
+                        # Noise floor -> thresholds: the position did not
+                        # change during calibration, so any diff is noise.
+                        grays = [prep(s) for s in cal_shots]
+                        noise = np.concatenate(
+                            [square_scores(x, reference, boxes).ravel()
+                             for x in grays[-5:]])
+                        change_thresh = max(CHANGE_THRESH,
+                                            float(np.percentile(noise, 99))
+                                            * 3.0)
+                        inst = [np.abs(a[PLAY_AREA] - b[PLAY_AREA]).mean()
+                                for a, b in zip(grays, grays[1:])]
+                        motion_eps = max(MOTION_EPS,
+                                         float(np.percentile(inst, 95)) * 3.0)
+                        undo.clear()
+                        last_move, note = "", (warning or "")
+                        prev_gray, stable = None, 0
+                        recent.clear()
+                        side = {(False, True): "bottom", (False, False): "top",
+                                (True, True): "right", (True, False): "left"}[
+                                    (transposed, wab)]
+                        print(f"Calibrated: white plays from the {side} of "
+                              f"the rectified view | change>{change_thresh:.1f}"
+                              f" motion>{motion_eps:.1f}")
+                        if warning:
+                            print("Orientation guess is unsure:", warning)
                         cal_shots = None
 
                 elif game is not None:
@@ -778,14 +841,15 @@ def main():
                 if hand_present:
                     game_status += " | hand over board"
 
+                H = board_homography(corners)
                 view = rect.copy()
                 draw_board_view(view, labels, hot, boxes, last_hl)
-                draw_hand_box(view, hand_box)
+                if hand_box is not None:
+                    draw_hand_quad(view, np.linalg.inv(H), hand_box)
                 cv2.imshow(WIN_BOARD, view)
-                if labels or last_hl or hand_box:
-                    H = board_homography(corners)
+                draw_hand_box(frame, hand_box)
+                if labels or last_hl:
                     fill_squares_frame(frame, H, last_hl)
-                    draw_hand_box_frame(frame, H, hand_box)
                     if labels:
                         pts = cv2.perspectiveTransform(
                             CENTERS.reshape(-1, 1, 2), H).reshape(GRID_N,
@@ -818,6 +882,19 @@ def main():
                 sqmap = square_map(*orient, mirrored)
                 inv_map = {sq: rc for rc, sq in sqmap.items()}
                 print("Files mirrored (K/Q swapped)")
+            elif key == ord("t") and game is not None and not game.move_stack:
+                # The auto-guessed armies axis was wrong (labels don't
+                # match what's on the board): swap it manually.
+                orient = (not orient[0], orient[1])
+                sqmap = square_map(*orient, mirrored)
+                inv_map = {sq: rc for rc, sq in sqmap.items()}
+                print("Armies axis swapped (transposed)")
+            elif key == ord("w") and game is not None and not game.move_stack:
+                # The auto-guessed white/black side was wrong: swap it.
+                orient = (orient[0], not orient[1])
+                sqmap = square_map(*orient, mirrored)
+                inv_map = {sq: rc for rc, sq in sqmap.items()}
+                print("White/black side swapped")
 
     finally:
         hand.stop()
