@@ -34,6 +34,10 @@ The square grid is not searched for in the frame: in the template plane
 the playing area is a perfect square, so the 8x8 lattice is its uniform
 subdivision projected with the tracking homography.
 
+The whole pipeline lives in the BoardTracker class, one call per frame:
+other scripts (chess_pieces.py) reuse it and build on the corners it
+returns; run standalone, this script just shows the tracking.
+
 Keys: q = quit. The LOCK button at the top right toggles the automatic
 freezing of the position when the board is still; turning it off returns
 to continuous tracking (and releases any active freeze).
@@ -364,240 +368,278 @@ def draw_clicks(frame, clicks):
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, COL_CLICK, 2)
 
 
-# ---------------------------------------------------------------- main loop
+# ------------------------------------------------------------ board tracker
 
 
-def main():
-    cap = open_camera(sys.argv[1] if len(sys.argv) > 1 else None)
+class BoardTracker:
+    """The whole tracking pipeline, one call per frame.
 
-    board = BoardModel()
-    board.load()
-    clicks = []        # clicked points (max 4)
-    learn_quad = None  # ordered corners during learning
-    shots = None       # accumulated rectified frames
-    smooth_corners = None  # smoothed corners (anti-flicker)
-    hold = 0               # remaining hold frames without lock-on
-    prev_gray = None       # previous frame for the optical flow
-    flow_src = None        # template points of the locked matches
-    flow_dst = None        # their position in the frame, followed by the flow
-    since_reseed = 0       # flow-only frames since the last ORB lock-on
-    locked_corners = None  # frozen position (board still)
-    stable_count = 0       # consecutive frames of stable tracking
-    since_check = 0        # frames since the last ORB check while locked
-    move_evidence = []     # off-position detections (candidate move)
-    last_check = ""        # outcome of the last check (for the status)
-    lock_enabled = True    # automatic freeze active (LOCK button)
-    btn_rect = None        # clickable button area (x0, y0, x1, y1)
+    update(frame) runs learning / tracking / position lock, draws the
+    tracking overlay (quadrilateral, grid, clicked points, LOCK button)
+    on the frame and returns (corners, status): corners is the displayed
+    4x2 position of the board, or None while there is nothing reliable.
+    Register on_mouse as the window's mouse callback: it collects the 4
+    corner clicks that (re)learn the board model and operates the LOCK
+    button. Other scripts build on the returned corners."""
 
-    def on_mouse(event, x, y, flags, param):
-        nonlocal lock_enabled, locked_corners, stable_count
-        if (event == cv2.EVENT_LBUTTONDOWN and btn_rect is not None
-                and btn_rect[0] <= x <= btn_rect[2]
-                and btn_rect[1] <= y <= btn_rect[3]):
-            lock_enabled = not lock_enabled
-            if not lock_enabled and locked_corners is not None:
+    def __init__(self):
+        self.board = BoardModel()
+        self.board.load()
+        self.clicks = []            # clicked points (max 4)
+        self.learn_quad = None      # ordered corners during learning
+        self.shots = None           # accumulated rectified frames
+        self.smooth_corners = None  # smoothed corners (anti-flicker)
+        self.hold = 0               # remaining hold frames without lock-on
+        self.prev_gray = None       # previous frame for the optical flow
+        self.flow_src = None        # template points of the locked matches
+        self.flow_dst = None        # their position, followed by the flow
+        self.since_reseed = 0       # flow-only frames since last ORB lock-on
+        self.locked_corners = None  # frozen position (board still)
+        self.stable_count = 0       # consecutive frames of stable tracking
+        self.since_check = 0        # frames since last ORB check while locked
+        self.move_evidence = []     # off-position detections (candidate move)
+        self.last_check = ""        # outcome of the last check (status)
+        self.lock_enabled = True    # automatic freeze active (LOCK button)
+        self.btn_rect = None        # clickable button area (x0, y0, x1, y1)
+
+    def on_mouse(self, event, x, y, flags=0, param=None):
+        if (event == cv2.EVENT_LBUTTONDOWN and self.btn_rect is not None
+                and self.btn_rect[0] <= x <= self.btn_rect[2]
+                and self.btn_rect[1] <= y <= self.btn_rect[3]):
+            self.lock_enabled = not self.lock_enabled
+            if not self.lock_enabled and self.locked_corners is not None:
                 # Immediate release: continuous tracking resumes.
-                locked_corners = None
-                stable_count = 0
-                move_evidence.clear()
+                self.locked_corners = None
+                self.stable_count = 0
+                self.move_evidence.clear()
             return
-        if learn_quad is not None:      # learning in progress: ignore
+        if self.learn_quad is not None:      # learning in progress: ignore
             return
-        if event == cv2.EVENT_LBUTTONDOWN and len(clicks) < 4:
-            clicks.append((x, y))
-        elif event == cv2.EVENT_RBUTTONDOWN and clicks:
+        if event == cv2.EVENT_LBUTTONDOWN and len(self.clicks) < 4:
+            self.clicks.append((x, y))
+        elif event == cv2.EVENT_RBUTTONDOWN and self.clicks:
             # Remove the clicked point (if the right-click lands nearby).
-            dist = [np.hypot(px - x, py - y) for px, py in clicks]
+            dist = [np.hypot(px - x, py - y) for px, py in self.clicks]
             nearest = int(np.argmin(dist))
             if dist[nearest] <= 20:
-                clicks.pop(nearest)
+                self.clicks.pop(nearest)
 
-    cv2.namedWindow(WIN)
-    cv2.setMouseCallback(WIN, on_mouse)
+    def _reset_tracking(self):
+        self.smooth_corners, self.hold = None, 0
+        self.prev_gray, self.flow_src, self.flow_dst = None, None, None
+        self.since_reseed = 0
+        self.locked_corners, self.stable_count, self.since_check = None, 0, 0
+        self.move_evidence.clear()
+        self.last_check = ""
 
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            break
+    def update(self, frame):
+        """One frame of tracking. Returns (corners, status)."""
+        board = self.board
+        display = None
 
         # 4 points clicked -> start learning (overwrites the model).
-        if learn_quad is None and len(clicks) == 4:
-            learn_quad = order_corners(np.array(clicks, dtype=np.float32))
-            shots = []
+        if self.learn_quad is None and len(self.clicks) == 4:
+            self.learn_quad = order_corners(
+                np.array(self.clicks, dtype=np.float32))
+            self.shots = []
 
-        if learn_quad is not None:
-            shots.append(rectify_to_template(frame, learn_quad))
-            status = (f"learning {len(shots)}/{LEARN_FRAMES}: "
+        if self.learn_quad is not None:
+            self.shots.append(rectify_to_template(frame, self.learn_quad))
+            status = (f"learning {len(self.shots)}/{LEARN_FRAMES}: "
                       "keep everything still")
-            draw_quad(frame, learn_quad, color=COL_CLICK)
-            if len(shots) >= LEARN_FRAMES:
-                template = np.median(np.stack(shots), axis=0).astype(np.uint8)
+            draw_quad(frame, self.learn_quad, color=COL_CLICK)
+            if len(self.shots) >= LEARN_FRAMES:
+                template = np.median(np.stack(self.shots),
+                                     axis=0).astype(np.uint8)
                 if board.build(template):
                     board.save()
                 else:
                     print("Learning failed: not enough texture in the area, "
                           "try again by clicking 4 new corners.")
-                learn_quad, shots = None, None
-                clicks.clear()
-                smooth_corners, hold = None, 0
-                prev_gray, flow_src, flow_dst = None, None, None
-                since_reseed = 0
-                locked_corners, stable_count, since_check = None, 0, 0
-                move_evidence.clear()
-                last_check = ""
+                self.learn_quad, self.shots = None, None
+                self.clicks.clear()
+                self._reset_tracking()
 
-        elif board.ready() and locked_corners is not None:
+        elif board.ready() and self.locked_corners is not None:
             # -------- frozen position: no continuous re-estimation --------
             status = "position locked"
-            since_check += 1
+            self.since_check += 1
             # At rest, check every LOCK_CHECK_EVERY frames; as soon as
             # there is a hint of movement, switch to burst checks to
             # decide quickly.
-            interval = LOCK_CHECK_BURST if move_evidence else LOCK_CHECK_EVERY
-            if since_check >= interval:
-                since_check = 0
+            interval = (LOCK_CHECK_BURST if self.move_evidence
+                        else LOCK_CHECK_EVERY)
+            if self.since_check >= interval:
+                self.since_check = 0
                 c_orb, _, _, info = board.locate(to_gray(frame))
                 if c_orb is not None and quad_is_sane(c_orb, frame.shape):
-                    disp = np.linalg.norm(c_orb - locked_corners,
+                    disp = np.linalg.norm(c_orb - self.locked_corners,
                                           axis=1).mean()
                     if disp < UNLOCK_DISP:
-                        move_evidence.clear()  # seen in place: all good
-                        last_check = f"in place ({disp:.0f}px)"
+                        self.move_evidence.clear()  # seen in place: all good
+                        self.last_check = f"in place ({disp:.0f}px)"
                     else:
-                        move_evidence.append(c_orb)
-                        last_check = f"off position ({disp:.0f}px)"
+                        self.move_evidence.append(c_orb)
+                        self.last_check = f"off position ({disp:.0f}px)"
                 else:
                     # Failed detection (hand covering it?): counts neither
                     # for nor against the move.
-                    last_check = f"not found ({info})"
-            if len(move_evidence) >= UNLOCK_CONSECUTIVE:
-                recent = np.stack(move_evidence[-UNLOCK_CONSECUTIVE:])
+                    self.last_check = f"not found ({info})"
+            if len(self.move_evidence) >= UNLOCK_CONSECUTIVE:
+                recent = np.stack(self.move_evidence[-UNLOCK_CONSECUTIVE:])
                 spread = np.linalg.norm(recent - recent.mean(axis=0),
                                         axis=2).mean()
                 if spread >= UNLOCK_AGREE_TOL:
                     # Erratic detections (hands on the pieces): drop the
                     # oldest and keep waiting for consistent confirmations.
-                    move_evidence.pop(0)
+                    self.move_evidence.pop(0)
                 else:
                     # Agreeing detections in a new position: the board
                     # really moved.
                     new_pos = recent.mean(axis=0).astype(np.float32)
-                    disp = np.linalg.norm(new_pos - locked_corners,
+                    disp = np.linalg.norm(new_pos - self.locked_corners,
                                           axis=1).mean()
-                    move_evidence.clear()
+                    self.move_evidence.clear()
                     if disp < RELOCK_DIRECT_DISP:
                         # Small settling: refreeze directly at the new
                         # position, without unlocking (no flicker).
-                        locked_corners = new_pos
-                        smooth_corners = new_pos
-                        last_check = f"realigned (+{disp:.0f}px)"
+                        self.locked_corners = new_pos
+                        self.smooth_corners = new_pos
+                        self.last_check = f"realigned (+{disp:.0f}px)"
                     else:
                         # Big move: full tracking restarts.
-                        smooth_corners = new_pos
-                        locked_corners = None
-                        stable_count = 0
-                        prev_gray, flow_src, flow_dst = None, None, None
+                        self.smooth_corners = new_pos
+                        self.locked_corners = None
+                        self.stable_count = 0
+                        self.prev_gray = None
+                        self.flow_src, self.flow_dst = None, None
                         status = "board moved: re-acquiring"
-            if locked_corners is not None:
-                if last_check:
-                    status += f" | check: {last_check}"
-                if move_evidence:
+            if self.locked_corners is not None:
+                if self.last_check:
+                    status += f" | check: {self.last_check}"
+                if self.move_evidence:
                     status += (f" | possible move "
-                               f"{len(move_evidence)}/{UNLOCK_CONSECUTIVE}")
-            display = (locked_corners if locked_corners is not None
-                       else smooth_corners)
+                               f"{len(self.move_evidence)}"
+                               f"/{UNLOCK_CONSECUTIVE}")
+            display = (self.locked_corners
+                       if self.locked_corners is not None
+                       else self.smooth_corners)
             draw_grid(frame, board_homography(display))
             draw_quad(frame, display)
-            if clicks:
-                status += f" | new corners: {len(clicks)}/4"
+            if self.clicks:
+                status += f" | new corners: {len(self.clicks)}/4"
 
         elif board.ready():
             gray = to_gray(frame)
             corners, via = None, ""
             # 1) Optical flow from the previous frame: cheap and robust to
             #    blur and marginal frames, as long as the points survive.
-            if prev_gray is not None and flow_dst is not None:
-                flowed = track_flow(prev_gray, gray, flow_src, flow_dst)
+            if self.prev_gray is not None and self.flow_dst is not None:
+                flowed = track_flow(self.prev_gray, gray,
+                                    self.flow_src, self.flow_dst)
                 if flowed is not None:
-                    corners, flow_src, flow_dst = flowed
-                    via = f"flow, {len(flow_dst)} points"
+                    corners, self.flow_src, self.flow_dst = flowed
+                    via = f"flow, {len(self.flow_dst)} points"
                 else:
-                    flow_src, flow_dst = None, None
+                    self.flow_src, self.flow_dst = None, None
             # 2) Global ORB matching: initial acquisition, recovery when
             #    the flow dies and periodic anti-drift re-acquisition.
-            since_reseed += 1
-            if corners is None or since_reseed >= RESEED_EVERY:
+            self.since_reseed += 1
+            if corners is None or self.since_reseed >= RESEED_EVERY:
                 c_orb, src_in, dst_in, info = board.locate(gray)
                 if c_orb is not None:
                     corners, via = c_orb, info
-                    flow_src, flow_dst = src_in, dst_in
-                    since_reseed = 0
+                    self.flow_src, self.flow_dst = src_in, dst_in
+                    self.since_reseed = 0
                 elif corners is None:
                     via = info
-            prev_gray = gray
+            self.prev_gray = gray
             if corners is not None and quad_is_sane(corners, frame.shape):
                 # Exponential smoothing: absorbs the estimate's jitter
                 # frame by frame without introducing perceivable lag.
-                prev_smooth = smooth_corners
-                if smooth_corners is None:
-                    smooth_corners = corners
+                prev_smooth = self.smooth_corners
+                if self.smooth_corners is None:
+                    self.smooth_corners = corners
                 else:
-                    smooth_corners = (SMOOTH_ALPHA * corners
-                                      + (1 - SMOOTH_ALPHA) * smooth_corners)
-                hold = HOLD_FRAMES
+                    self.smooth_corners = (
+                        SMOOTH_ALPHA * corners
+                        + (1 - SMOOTH_ALPHA) * self.smooth_corners)
+                self.hold = HOLD_FRAMES
                 # Stability: if the smoothed position is nearly still for
                 # enough consecutive frames, freeze it (re-estimation ends).
                 if (prev_smooth is not None
-                        and np.linalg.norm(smooth_corners - prev_smooth,
+                        and np.linalg.norm(self.smooth_corners - prev_smooth,
                                            axis=1).mean() < LOCK_STABLE_TOL):
-                    stable_count += 1
+                    self.stable_count += 1
                 else:
-                    stable_count = 0
-                if lock_enabled and stable_count >= LOCK_STABLE_FRAMES:
-                    locked_corners = smooth_corners.copy()
-                    stable_count, since_check = 0, 0
-                    move_evidence.clear()
-                    last_check = ""
+                    self.stable_count = 0
+                if (self.lock_enabled
+                        and self.stable_count >= LOCK_STABLE_FRAMES):
+                    self.locked_corners = self.smooth_corners.copy()
+                    self.stable_count, self.since_check = 0, 0
+                    self.move_evidence.clear()
+                    self.last_check = ""
                     # The flow is no longer needed: while locked, only the
                     # periodic ORB check runs.
-                    prev_gray, flow_src, flow_dst = None, None, None
+                    self.prev_gray = None
+                    self.flow_src, self.flow_dst = None, None
                     status = "position locked (board still)"
-                elif lock_enabled:
-                    status = (f"board acquired ({via}) | "
-                              f"stable {stable_count}/{LOCK_STABLE_FRAMES}")
+                elif self.lock_enabled:
+                    status = (f"board acquired ({via}) | stable "
+                              f"{self.stable_count}/{LOCK_STABLE_FRAMES}")
                 else:
                     status = f"board acquired ({via})"
-            elif hold > 0 and smooth_corners is not None:
+            elif self.hold > 0 and self.smooth_corners is not None:
                 # Lock-on dropped for a moment: keep the last position
                 # instead of making the quadrilateral blink.
-                hold -= 1
-                stable_count = 0
+                self.hold -= 1
+                self.stable_count = 0
                 if corners is not None:
                     # There was a lock-on but the quadrilateral is
                     # degenerate: also drop the flow points, they are
                     # dragging the homography.
-                    flow_src, flow_dst = None, None
+                    self.flow_src, self.flow_dst = None, None
                 status = "lock-on lost: holding last position"
             else:
-                smooth_corners = None
-                flow_src, flow_dst = None, None
-                stable_count = 0
+                self.smooth_corners = None
+                self.flow_src, self.flow_dst = None, None
+                self.stable_count = 0
                 status = f"board not found ({via})"
-            display = (locked_corners if locked_corners is not None
-                       else smooth_corners)
+            display = (self.locked_corners
+                       if self.locked_corners is not None
+                       else self.smooth_corners)
             if display is not None:
                 # Homography from the current corners: grid and
                 # quadrilateral consistent, without flicker.
                 draw_grid(frame, board_homography(display))
                 draw_quad(frame, display)
-            if clicks:
-                status += f" | new corners: {len(clicks)}/4"
+            if self.clicks:
+                status += f" | new corners: {len(self.clicks)}/4"
 
         else:
-            status = f"click the 4 corners of the board ({len(clicks)}/4)"
+            status = f"click the 4 corners of the board ({len(self.clicks)}/4)"
 
-        draw_clicks(frame, clicks)
-        btn_rect = draw_lock_button(frame, lock_enabled)
+        draw_clicks(frame, self.clicks)
+        self.btn_rect = draw_lock_button(frame, self.lock_enabled)
+        return display, status
+
+
+# ---------------------------------------------------------------- main loop
+
+
+def main():
+    cap = open_camera(sys.argv[1] if len(sys.argv) > 1 else None)
+    tracker = BoardTracker()
+
+    cv2.namedWindow(WIN)
+    cv2.setMouseCallback(WIN, tracker.on_mouse)
+
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+
+        _, status = tracker.update(frame)
         cv2.putText(frame, status, (10, 25),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
         cv2.imshow(WIN, frame)

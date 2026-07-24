@@ -1,0 +1,680 @@
+"""
+Follows a real chess game in real time and labels every piece, starting
+from the known initial position.
+
+Usage: python chess_pieces.py [device] — the video source is handled by
+camera.py.
+
+The division of labor is clean: green_corners.py OWNS the board — its
+BoardTracker learns the board from 4 corner clicks, tracks it, freezes
+the position when still (LOCK) and hands the 4 corners to this script
+every frame. Here only the GAME is handled: given the corners, the board
+is rectified to the canonical frontal view and the moves are read off
+the images. Clicking 4 corners (re)learns the board model exactly like
+in green_corners.py; the LOCK button works too.
+
+The pieces are never recognized visually — too fragile. Instead the
+script exploits what a game guarantees: the starting position is always
+the same, so every piece's identity is known before the first move, and
+from then on the position only changes by legal moves. When the
+rectified board has been still for a moment it is compared with the
+image of the LAST CONFIRMED POSITION: the squares whose appearance
+changed are the footprint of the move, and python-chess enumerates the
+legal moves of the side to move — the move whose squares (from, to,
+plus rook squares for castling and the captured pawn for en passant)
+all changed the most is the one that was played. Hands and occlusions
+either trip the motion gate or match no legal move, so they are
+ignored; captures, castling, en passant and promotions (assumed to
+queen) are recognized by the rules, not by pixels. A change touching
+too many squares at once is treated as occlusion (an arm, not a move)
+and a move is committed only after the same reading persists for
+several evaluations once the motion stopped: an arm resting over the
+board does not produce a persistent legal reading. The last confirmed
+move is highlighted on both views (yellow = from, green = to).
+
+The only appearance analysis left is one-shot, when S is pressed on the
+starting position: the 32 empty middle squares vs the 32 occupied ones
+reveal along which axis the armies face each other and the piece
+brightness reveals which side white plays from. Change-detection
+thresholds are measured from the camera noise during the same capture.
+
+Seen from a low side camera, a piece spills onto the square behind it
+(away from the camera), lighting up extra squares. The homography
+knows the viewpoint: pieces point up in the frame, and mapping that
+direction into the template gives where they lean, while the quad's
+distance from a parallelogram gives how strong the perspective is
+(zero overhead). Every square is then scored on a window shifted away
+from the camera, squares in the "spill shadow" of an occupied square
+count half, and a change matching two unrelated readings is left
+pending rather than guessed. Frames are also re-aligned to the
+reference by phase correlation, and with the automatic LOCK enabled
+the moves are evaluated only while the board position is frozen: both
+kill the false diffs that tracking jitter paints on every piece edge.
+
+If the King/Queen labels appear swapped (the camera may see the board
+mirrored), press F before the first move. U undoes the last detected
+move (also restoring its reference image) if something was misread.
+
+Keys: s = calibrate on the starting position, u = undo last move,
+f = mirror the files (before the first move), q = quit.
+"""
+
+import sys
+from collections import deque
+
+import chess
+import cv2
+import numpy as np
+
+from camera import open_camera
+from green_corners import (GRID_N, TEMPLATE_MARGIN, TEMPLATE_SIZE,
+                           BoardTracker, board_homography, grid_ticks,
+                           rectify_to_template)
+
+# --------------------------------------------------------------- parameters
+
+# Move detection: the rectified board must be still for STABLE_FRAMES
+# before its difference from the reference position is interpreted.
+# Both thresholds get re-measured from the camera noise at calibration.
+STABLE_FRAMES = 8        # still frames before evaluating a change
+MOTION_EPS = 2.0         # mean frame-to-frame diff that counts as motion
+CHANGE_THRESH = 10.0     # mean |diff| vs reference that flags a square
+REF_FRAMES = 10          # stable frames blended into a reference image
+CAL_FRAMES = 20          # frames accumulated during calibration
+
+# An arm resting quasi-still over the board can slip past the motion
+# gate: a move is committed only after the SAME reading persists for
+# several evaluations after motion ceased (a hand's interpretation does
+# not persist, a played move does), and a change touching too many
+# squares at once is treated as occlusion, not as a move.
+CONFIRM_FRAMES = 6       # consecutive agreeing evaluations to commit
+MAX_HOT = 6              # more changed squares than this = hand/occlusion
+
+# One-shot orientation detection on the starting position (armies axis
+# + which side is white), same idea as before but used only once.
+PATCH = 24               # normalized patch side for orientation stats
+DIFF_THRESH = 25         # gray difference that marks a "piece pixel"
+MIN_COLOR_GAP = 12.0     # min brightness gap between the two armies
+
+INNER_FRACTION = 0.6     # central part of the square used everywhere
+SQUARE = (TEMPLATE_SIZE - 2 * TEMPLATE_MARGIN) / GRID_N
+
+# Side-view overhang: seen from a low camera a piece covers its own
+# square AND spills onto the next one away from the camera, so a single
+# move lights up extra squares (and can mimic a shorter legal move).
+# Three defenses, all fading out by themselves for an overhead camera:
+#  - each square is scored on a window shifted away from the camera, so
+#    the spill of the camera-ward neighbour falls outside it;
+#  - squares lying right behind a piece of the tracked position (its
+#    "spill shadow") have their evidence discounted;
+#  - a move is committed only when no unrelated reading is nearly as
+#    strong, otherwise the script waits for a cleaner look.
+LEAN_REF = 0.12          # perspective strength of a "full" side view
+SHADOW_FACTOR = 0.5      # score multiplier for spill-shadow squares
+SHADOW_MIN_SHIFT = 3.0   # window shift (px) that activates the shadows
+MARGIN = 1.3             # best reading must beat disjoint rivals by this
+
+# Tracking jitter of 1-2 px would light up every piece edge in the
+# diff: frames are re-aligned to the reference by phase correlation
+# before scoring, and evaluation waits for the tracker's position LOCK.
+ALIGN_MAX = 4.0          # trustable re-alignment (px); beyond = moved
+
+WIN = "Chess game"
+WIN_BOARD = "Rectified board"
+
+# Inner slice of each template square, precomputed.
+_PAD = SQUARE * (1 - INNER_FRACTION) / 2
+INNER = {(r, c): (slice(int(TEMPLATE_MARGIN + r * SQUARE + _PAD),
+                        int(TEMPLATE_MARGIN + (r + 1) * SQUARE - _PAD)),
+                  slice(int(TEMPLATE_MARGIN + c * SQUARE + _PAD),
+                        int(TEMPLATE_MARGIN + (c + 1) * SQUARE - _PAD)))
+         for r in range(8) for c in range(8)}
+PLAY_AREA = (slice(TEMPLATE_MARGIN, TEMPLATE_SIZE - TEMPLATE_MARGIN),) * 2
+
+
+def prep(rect):
+    """Blurred float gray of the rectified board: all diffs happen here."""
+    gray = cv2.cvtColor(rect, cv2.COLOR_BGR2GRAY)
+    return cv2.GaussianBlur(gray, (5, 5), 0).astype(np.float32)
+
+
+def square_scores(g, ref, boxes=None):
+    """Mean |difference| from the reference, per template square,
+    sampled inside `boxes` (defaults to the centered inner windows)."""
+    boxes = boxes or INNER
+    d = np.abs(g - ref)
+    return np.array([[d[boxes[r, c]].mean() for c in range(8)]
+                     for r in range(8)], dtype=np.float32)
+
+
+def lean_vector(corners):
+    """Template-plane direction the pieces lean toward, and how much.
+
+    Direction: webcams sit roughly level, so pieces point up in the
+    FRAME; mapping a small upward step through the inverse homography
+    gives their direction in the template view -- robust to the board
+    being rotated in the frame (edge-length heuristics are not).
+    Amount: the perspective strength of the quad, measured as how far
+    it is from a parallelogram (midpoints of the diagonals coincide for
+    any affine view, so this is zero for an overhead camera at any
+    rotation). Scaled by LEAN_REF."""
+    tl, tr, br, bl = corners
+    edges = np.linalg.norm(np.roll(corners, -1, axis=0) - corners, axis=1)
+    persp = np.linalg.norm((tl + br) / 2 - (tr + bl) / 2) / edges.mean()
+    H = board_homography(corners)
+    center = np.float32([[[TEMPLATE_SIZE / 2, TEMPLATE_SIZE / 2]]])
+    f = cv2.perspectiveTransform(center, H)
+    f_up = f - np.float32([0, 30])
+    back = cv2.perspectiveTransform(f_up, np.linalg.inv(H)).reshape(2)
+    d = back - center.reshape(2)
+    n = np.linalg.norm(d)
+    if n < 1e-6:
+        return np.zeros(2)
+    return d / n * (persp / LEAN_REF)
+
+
+def sample_boxes(corners):
+    """Per-square scoring windows, shifted away from the camera by up to
+    the window padding (full shift for a clear side view, none for an
+    overhead one). Returns (boxes, shift_vector)."""
+    v = lean_vector(corners)
+    mag = float(np.hypot(*v))
+    if mag < 1e-6:
+        return dict(INNER), np.zeros(2)
+    shift = v / mag * _PAD * min(1.0, mag)
+    half = SQUARE / 2 - _PAD
+    boxes = {}
+    for r in range(8):
+        for c in range(8):
+            cx, cy = CENTERS[r, c] + shift
+            x0 = int(np.clip(cx - half, TEMPLATE_MARGIN + c * SQUARE,
+                             TEMPLATE_MARGIN + (c + 1) * SQUARE - 2 * half))
+            y0 = int(np.clip(cy - half, TEMPLATE_MARGIN + r * SQUARE,
+                             TEMPLATE_MARGIN + (r + 1) * SQUARE - 2 * half))
+            side = int(2 * half)
+            boxes[r, c] = (slice(y0, y0 + side), slice(x0, x0 + side))
+    return boxes, shift
+
+
+def align_to(g, reference):
+    """Sub-pixel translation of g onto the reference (phase correlation
+    on the play area): a pixel or two of tracking jitter would light up
+    every piece edge in the diff. Returns (aligned, offset); aligned is
+    None when the offset is too large to trust (the view really moved)."""
+    (dx, dy), _ = cv2.phaseCorrelate(
+        np.ascontiguousarray(reference[PLAY_AREA]),
+        np.ascontiguousarray(g[PLAY_AREA]))
+    off = float(np.hypot(dx, dy))
+    if off > ALIGN_MAX:
+        return None, off
+    if off < 0.2:
+        return g, off
+    M = np.float32([[1, 0, -dx], [0, 1, -dy]])
+    h, w = g.shape
+    return cv2.warpAffine(g, M, (w, h),
+                          borderMode=cv2.BORDER_REPLICATE), off
+
+
+# ------------------------------------------------- one-shot orientation
+
+
+def detect_orientation(rect):
+    """From the STARTING position image: along which template axis the
+    armies face each other and which side white plays from. Returns
+    (transposed, white_at_bottom, error): 'bottom' means board rows 6-7,
+    where board coords = template coords transposed when needed so that
+    the rows always run from one army to the other."""
+    gray = prep(rect)
+    raw = {(r, c): cv2.resize(gray[INNER[r, c]], (PATCH, PATCH))
+           for r in range(8) for c in range(8)}
+    best = None
+    for transposed in (False, True):
+        patches = {(r, c): raw[(c, r) if transposed else (r, c)]
+                   for r in range(8) for c in range(8)}
+        # Empty references per square color (parity), from the 4 middle
+        # rows that the starting position leaves free.
+        refs = {p: np.median(np.stack(
+            [patches[r, c] for r in range(2, 6) for c in range(8)
+             if (r + c) % 2 == p]), axis=0) for p in (0, 1)}
+        frac = {rc: (np.abs(patches[rc] - refs[sum(rc) % 2])
+                     > DIFF_THRESH).mean() for rc in patches}
+        empty = [frac[r, c] for r in range(2, 6) for c in range(8)]
+        occupied = [frac[r, c] for r in (0, 1, 6, 7) for c in range(8)]
+        lo, hi = np.percentile(empty, 95), np.percentile(occupied, 5)
+        if best is None or hi - lo > best[0]:
+            best = (hi - lo, transposed, patches, refs, lo, hi)
+    _, transposed, patches, refs, lo, hi = best
+    if hi <= lo:
+        return None, None, (f"empty and occupied squares look alike "
+                            f"(empty<={lo:.2f} occupied>={hi:.2f}): is the "
+                            "starting position fully in view?")
+    levels = {}
+    for side, rows in (("top", (0, 1)), ("bottom", (6, 7))):
+        vals = []
+        for r in rows:
+            for c in range(8):
+                mask = (np.abs(patches[r, c] - refs[(r + c) % 2])
+                        > DIFF_THRESH)
+                if mask.any():
+                    vals.append(patches[r, c][mask].mean())
+        levels[side] = float(np.mean(vals))
+    if abs(levels["top"] - levels["bottom"]) < MIN_COLOR_GAP:
+        return None, None, (f"cannot tell the two armies apart (brightness "
+                            f"{levels['top']:.0f} vs {levels['bottom']:.0f})")
+    return transposed, levels["bottom"] > levels["top"], None
+
+
+def square_map(transposed, white_at_bottom, mirrored):
+    """Template square (r, c) -> chess.Square. `mirrored` flips the
+    files: the camera cannot tell on which side of the board it stands,
+    so kings and queens may need the F key to swap."""
+    m = {}
+    for r in range(8):
+        for c in range(8):
+            br, bc = (c, r) if transposed else (r, c)
+            rank = 7 - br if white_at_bottom else br
+            file = bc if white_at_bottom else 7 - bc
+            if mirrored:
+                file = 7 - file
+            m[(r, c)] = chess.square(file, rank)
+    return m
+
+
+# ------------------------------------------------------------ move finding
+
+
+def move_squares(board, move):
+    """All chess squares whose appearance a move changes: from and to,
+    plus the rook squares when castling and the captured pawn's square
+    for en passant."""
+    sqs = {move.from_square, move.to_square}
+    if board.is_castling(move):
+        rank = chess.square_rank(move.from_square)
+        if board.is_kingside_castling(move):
+            sqs |= {chess.square(7, rank), chess.square(5, rank)}
+        else:
+            sqs |= {chess.square(0, rank), chess.square(3, rank)}
+    if board.is_en_passant(move):
+        sqs.add(chess.square(chess.square_file(move.to_square),
+                             chess.square_rank(move.from_square)))
+    return sqs
+
+
+def shadow_squares(game, sqmap, shift):
+    """Squares in the 'spill shadow' of the tracked position: empty, but
+    right behind an occupied square (away from the camera), where that
+    piece's head shows up in the rectified view. Their evidence gets
+    discounted, so a pawn two-step is not mistaken for the one-step
+    onto the square its own head just vacated."""
+    mag = float(np.linalg.norm(shift))
+    if mag < SHADOW_MIN_SHIFT:
+        return frozenset()
+    ux, uy = shift / mag
+    dr, dc = int(round(uy)), int(round(ux))
+    if (dr, dc) == (0, 0):
+        return frozenset()
+    out = set()
+    for (r, c), sq in sqmap.items():
+        if game.piece_at(sq) is None:
+            continue
+        rr, cc = r + dr, c + dc
+        if 0 <= rr < 8 and 0 <= cc < 8:
+            behind = sqmap[rr, cc]
+            if game.piece_at(behind) is None:
+                out.add(behind)
+    return frozenset(out)
+
+
+def find_move(board, sq_score, thresh, shadows=frozenset()):
+    """The legal move that best explains the changed squares: ALL of its
+    squares must have changed above the threshold (min-score: a move
+    gets no credit for one huge square, every square must move), with
+    spill-shadow squares discounted. Among the fitting moves, the one
+    explaining MORE squares wins first -- castling would otherwise lose
+    to its own rook move, whose two squares changed just as much --
+    then the higher min-score. A DISJOINT runner-up nearly as strong
+    means the diff supports two unrelated readings (spill, alignment
+    noise): better to wait than to guess. Returns (move, score, why)."""
+    cands = []
+    for m in board.legal_moves:
+        if m.promotion and m.promotion != chess.QUEEN:
+            continue  # same footprint as the queen promotion
+        sqs = move_squares(board, m)
+        discounted = [sq_score[sq] * (SHADOW_FACTOR if sq in shadows else 1.0)
+                      for sq in sqs]
+        score = min(discounted)
+        if score >= thresh:
+            # Total evidence breaks min-score ties between moves that
+            # share their weakest square (e.g. the same from-square).
+            cands.append((len(sqs), score, sum(discounted), m, sqs))
+    if not cands:
+        return None, 0.0, "no legal move fits the changed squares"
+    cands.sort(key=lambda t: (t[0], t[1], t[2]), reverse=True)
+    _, score, _, move, sqs = cands[0]
+    for _, s2, _, m2, sq2 in cands[1:]:
+        if sqs.isdisjoint(sq2) and score < MARGIN * s2:
+            return None, score, (f"ambiguous: {board.san(move)} vs "
+                                 f"{board.san(m2)}")
+    return move, score, ""
+
+
+# ------------------------------------------------------------------ drawing
+
+
+def square_centers():
+    t = TEMPLATE_MARGIN + (np.arange(GRID_N) + 0.5) * SQUARE
+    return np.array([[x, y] for y in t for x in t],
+                    dtype=np.float32).reshape(GRID_N, GRID_N, 2)
+
+
+CENTERS = square_centers()
+
+LABEL_STYLE = {"w": ((255, 255, 255), (0, 0, 0)),
+               "b": ((30, 30, 30), (255, 255, 255))}
+
+
+def put_label(img, text, center, color_key):
+    fill, outline = LABEL_STYLE[color_key]
+    (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+    org = (int(center[0] - tw / 2), int(center[1] + th / 2))
+    cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, 0.55, outline, 4)
+    cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, 0.55, fill, 2)
+
+
+def piece_labels(board, sqmap):
+    """Template-square labels ('wN', 'bQ', ...) of the tracked position."""
+    labels = {}
+    for rc, sq in sqmap.items():
+        piece = board.piece_at(sq)
+        if piece:
+            labels[rc] = ("w" if piece.color else "b") + \
+                piece.symbol().upper()
+    return labels
+
+
+HL_COLORS = {"from": (0, 210, 230), "to": (60, 200, 0)}  # BGR
+HL_ALPHA = 0.35
+
+
+def square_rect(r, c):
+    x0 = int(TEMPLATE_MARGIN + c * SQUARE)
+    y0 = int(TEMPLATE_MARGIN + r * SQUARE)
+    return x0, y0, int(SQUARE)
+
+
+def fill_square(img, r, c, color):
+    """Alpha-fills one template square (last-move highlight)."""
+    x0, y0, s = square_rect(r, c)
+    roi = img[y0:y0 + s, x0:x0 + s]
+    roi[:] = (roi * (1 - HL_ALPHA)
+              + np.array(color, dtype=np.float32) * HL_ALPHA).astype(np.uint8)
+
+
+def draw_board_view(view, labels, hot, boxes=None, highlights=()):
+    """Grid, labels, last-move highlight and changed-square outlines on
+    the rectified board. The outlines show the actual (lean-shifted)
+    scoring windows."""
+    boxes = boxes or INNER
+    for (r, c), kind in highlights:
+        fill_square(view, r, c, HL_COLORS[kind])
+    t = grid_ticks().astype(int)
+    for v in t:
+        cv2.line(view, (t[0], v), (t[-1], v), (0, 200, 255), 1)
+        cv2.line(view, (v, t[0]), (v, t[-1]), (0, 200, 255), 1)
+    for r, c in hot:
+        y, x = boxes[r, c]
+        cv2.rectangle(view, (x.start - 4, y.start - 4),
+                      (x.stop + 4, y.stop + 4), (0, 0, 255), 2)
+    if labels:
+        for (r, c), text in labels.items():
+            put_label(view, text, CENTERS[r, c], text[0])
+
+
+def fill_squares_frame(frame, H, highlights):
+    """Projects the highlighted squares into the camera frame and
+    alpha-fills them there too."""
+    if not highlights:
+        return
+    overlay = frame.copy()
+    for (r, c), kind in highlights:
+        x0, y0, s = square_rect(r, c)
+        quad = np.float32([[x0, y0], [x0 + s, y0],
+                           [x0 + s, y0 + s], [x0, y0 + s]])
+        poly = cv2.perspectiveTransform(quad.reshape(-1, 1, 2), H)
+        cv2.fillPoly(overlay, [poly.astype(np.int32)], HL_COLORS[kind])
+    cv2.addWeighted(overlay, HL_ALPHA, frame, 1 - HL_ALPHA, 0, dst=frame)
+
+
+# ---------------------------------------------------------------- main loop
+
+
+def main():
+    cap = open_camera(sys.argv[1] if len(sys.argv) > 1 else None)
+    tracker = BoardTracker()   # the board is green_corners' business
+
+    cal_shots = None                      # frames accumulated by calibration
+    game = None                           # chess.Board() once calibrated
+    orient = None                         # (transposed, white_at_bottom)
+    mirrored = False
+    sqmap = None                          # template (r, c) -> chess.Square
+    reference = None                      # gray image of the last position
+    motion_eps, change_thresh = MOTION_EPS, CHANGE_THRESH
+    prev_gray = None                      # previous rectified gray
+    stable = 0                            # consecutive still frames
+    recent = deque(maxlen=REF_FRAMES)     # last still frames (next reference)
+    undo = []                             # (board copy, reference) stack
+    last_move, note = "", ""
+    boxes, boxes_key = None, None         # lean-shifted scoring windows
+    box_shift = np.zeros(2)               # current window shift (px)
+    printed_shift = np.zeros(2)           # last shift reported on stdout
+    pending_move, pending_count = None, 0  # move awaiting confirmation
+    last_hl = []                          # last-move highlight squares
+    inv_map = None                        # chess.Square -> template (r, c)
+
+    cv2.namedWindow(WIN)
+    cv2.setMouseCallback(WIN, tracker.on_mouse)
+
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+
+        corners, track_status = tracker.update(frame)
+
+        hot, labels = [], None
+        game_status = ""
+        if corners is None:
+            # No board this frame: the game state survives, the image
+            # pipeline restarts when the tracker re-acquires.
+            prev_gray, stable = None, 0
+            recent.clear()
+            if cal_shots is not None:
+                cal_shots = None
+                game_status = "calibration aborted: board lost"
+        else:
+            rect = rectify_to_template(frame, corners)
+            g = prep(rect)
+            # Scoring windows follow the camera viewpoint (recomputed
+            # only when the tracked corners actually move, reported only
+            # when the shift changes appreciably).
+            if boxes_key is None or np.abs(corners - boxes_key).max() > 0.5:
+                boxes, box_shift = sample_boxes(corners)
+                boxes_key = corners.copy()
+                if np.linalg.norm(box_shift - printed_shift) > 2.0:
+                    printed_shift = box_shift.copy()
+                    print(f"Overhang compensation: scoring windows shifted "
+                          f"({box_shift[0]:+.0f}, {box_shift[1]:+.0f}) px")
+
+            if cal_shots is not None:
+                # -------------------- calibration -----------------------
+                cal_shots.append(rect)
+                game_status = (f"calibrating {len(cal_shots)}/{CAL_FRAMES}: "
+                               "keep everything still")
+                if len(cal_shots) >= CAL_FRAMES:
+                    median = np.median(np.stack(cal_shots),
+                                       axis=0).astype(np.uint8)
+                    transposed, wab, err = detect_orientation(median)
+                    if err:
+                        print("Calibration failed:", err)
+                        note = err
+                    else:
+                        orient = (transposed, wab)
+                        sqmap = square_map(transposed, wab, mirrored)
+                        inv_map = {sq: rc for rc, sq in sqmap.items()}
+                        last_hl = []
+                        pending_move, pending_count = None, 0
+                        game = chess.Board()
+                        reference = prep(median)
+                        # Noise floor -> thresholds: the position did not
+                        # change during calibration, so any diff is noise.
+                        grays = [prep(s) for s in cal_shots]
+                        noise = np.concatenate(
+                            [square_scores(x, reference, boxes).ravel()
+                             for x in grays[-5:]])
+                        change_thresh = max(CHANGE_THRESH,
+                                            float(np.percentile(noise, 99))
+                                            * 3.0)
+                        inst = [np.abs(a[PLAY_AREA] - b[PLAY_AREA]).mean()
+                                for a, b in zip(grays, grays[1:])]
+                        motion_eps = max(MOTION_EPS,
+                                         float(np.percentile(inst, 95)) * 3.0)
+                        undo.clear()
+                        last_move, note = "", ""
+                        prev_gray, stable = None, 0
+                        recent.clear()
+                        side = {(False, True): "bottom", (False, False): "top",
+                                (True, True): "right", (True, False): "left"}[
+                                    (transposed, wab)]
+                        print(f"Calibrated: white plays from the {side} of "
+                              f"the rectified view | change>{change_thresh:.1f}"
+                              f" motion>{motion_eps:.1f}")
+                    cal_shots = None
+
+            elif game is not None:
+                # ------------------- move detection ---------------------
+                if prev_gray is not None:
+                    inst = np.abs(g[PLAY_AREA] - prev_gray[PLAY_AREA]).mean()
+                    if inst > motion_eps:
+                        stable = 0
+                        recent.clear()
+                        # Confirmations must all come AFTER the hand left.
+                        pending_move, pending_count = None, 0
+                    else:
+                        stable += 1
+                        recent.append(g)
+                prev_gray = g
+
+                # With the automatic LOCK on, moves are evaluated only
+                # while the tracker holds a frozen position: a swimming
+                # rectification lights up spurious squares everywhere.
+                settled = (tracker.locked_corners is not None
+                           or not tracker.lock_enabled)
+                if (settled and stable >= STABLE_FRAMES
+                        and reference is not None):
+                    ga, off = align_to(g, reference)
+                    if ga is None:
+                        note = f"view off by {off:.1f}px"
+                        ga = g
+                        scores = None
+                    else:
+                        scores = square_scores(ga, reference, boxes)
+                    hot = ([] if scores is None else
+                           [(r, c) for r in range(8) for c in range(8)
+                            if scores[r, c] >= change_thresh])
+                    if len(hot) > MAX_HOT:
+                        note = f"{len(hot)} squares changed (hand?)"
+                        pending_move, pending_count = None, 0
+                    elif hot:
+                        sq_score = {sqmap[rc]: float(scores[rc])
+                                    for rc in sqmap}
+                        shadows = shadow_squares(game, sqmap, box_shift)
+                        move, sc, why = find_move(game, sq_score,
+                                                  change_thresh, shadows)
+                        if move is None:
+                            note = why
+                            pending_move, pending_count = None, 0
+                        elif move != pending_move:
+                            pending_move, pending_count = move, 1
+                            note = (f"confirming {game.san(move)} "
+                                    f"(1/{CONFIRM_FRAMES})")
+                        elif pending_count + 1 < CONFIRM_FRAMES:
+                            pending_count += 1
+                            note = (f"confirming {game.san(move)} "
+                                    f"({pending_count}/{CONFIRM_FRAMES})")
+                        else:
+                            undo.append((game.copy(), reference))
+                            san = game.san(move)
+                            n = game.fullmove_number
+                            dots = "." if game.turn else "..."
+                            last_move = f"{n}{dots}{san}"
+                            last_hl = [(inv_map[move.from_square], "from"),
+                                       (inv_map[move.to_square], "to")]
+                            game.push(move)
+                            reference = np.median(np.stack(recent), axis=0) \
+                                if recent else g
+                            stable = 0
+                            recent.clear()
+                            pending_move, pending_count = None, 0
+                            note = ""
+                            print("Move:", last_move, f"(score {sc:.1f})")
+
+                moving = ("..." if stable < STABLE_FRAMES
+                          else "still" if settled else "waiting for lock")
+                turn = "white" if game.turn else "black"
+                game_status = f"{turn} to move | {moving}"
+                if last_move:
+                    game_status += f" | last: {last_move}"
+                if note:
+                    game_status += f" | {note}"
+                if game.is_game_over():
+                    game_status = f"game over ({game.result()})"
+                labels = piece_labels(game, sqmap)
+
+            else:
+                game_status = ("set up the START position and press S")
+
+            view = rect.copy()
+            draw_board_view(view, labels, hot, boxes, last_hl)
+            cv2.imshow(WIN_BOARD, view)
+            if labels or last_hl:
+                H = board_homography(corners)
+                fill_squares_frame(frame, H, last_hl)
+                if labels:
+                    pts = cv2.perspectiveTransform(
+                        CENTERS.reshape(-1, 1, 2), H).reshape(GRID_N,
+                                                              GRID_N, 2)
+                    for (r, c), text in labels.items():
+                        put_label(frame, text, pts[r, c], text[0])
+
+        cv2.putText(frame, track_status, (10, 25),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+        if game_status:
+            cv2.putText(frame, game_status, (10, 52),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (180, 255, 180), 2)
+        cv2.imshow(WIN, frame)
+
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord("q"):
+            break
+        if key == ord("s") and corners is not None and cal_shots is None:
+            cal_shots = []
+        elif key == ord("u") and undo:
+            game, reference = undo.pop()
+            stable = 0
+            recent.clear()
+            pending_move, pending_count = None, 0
+            last_hl = []
+            last_move = "undone"
+            print("Last move undone")
+        elif key == ord("f") and game is not None and not game.move_stack:
+            mirrored = not mirrored
+            sqmap = square_map(*orient, mirrored)
+            inv_map = {sq: rc for rc, sq in sqmap.items()}
+            print("Files mirrored (K/Q swapped)")
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
