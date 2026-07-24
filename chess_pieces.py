@@ -105,9 +105,13 @@ CONFIRM_FRAMES = 6       # consecutive agreeing evaluations to commit
 MAX_HOT = 6              # more changed squares than this = hand/occlusion
 
 # One-shot orientation detection on the starting position (armies axis
-# + which side is white), same idea as before but used only once.
+# + which side is white), same idea as before but used only once. Same
+# continuous mean-|diff| statistic as move detection (no fixed pixel
+# threshold, which saturates on a real photo's wood grain/webcam noise
+# and can silently invert the empty-vs-occupied comparison).
 PATCH = 24               # normalized patch side for orientation stats
-DIFF_THRESH = 25         # gray difference that marks a "piece pixel"
+ORIENT_MIN_GAP = 4.0     # min empty/occupied separation to trust (gray levels)
+ORIENT_MIN_RATIO = 1.4   # occupied score must be at least this x the empty one
 MIN_COLOR_GAP = 12.0     # min brightness gap between the two armies
 
 INNER_FRACTION = 0.6     # central part of the square used everywhere
@@ -371,28 +375,26 @@ def detect_orientation(rect):
         refs = {p: np.median(np.stack(
             [patches[r, c] for r in range(2, 6) for c in range(8)
              if (r + c) % 2 == p]), axis=0) for p in (0, 1)}
-        frac = {rc: (np.abs(patches[rc] - refs[sum(rc) % 2])
-                     > DIFF_THRESH).mean() for rc in patches}
-        empty = [frac[r, c] for r in range(2, 6) for c in range(8)]
-        occupied = [frac[r, c] for r in (0, 1, 6, 7) for c in range(8)]
+        score = {rc: float(np.abs(patches[rc] - refs[sum(rc) % 2]).mean())
+                 for rc in patches}
+        empty = [score[r, c] for r in range(2, 6) for c in range(8)]
+        occupied = [score[r, c] for r in (0, 1, 6, 7) for c in range(8)]
         lo, hi = np.percentile(empty, 95), np.percentile(occupied, 5)
         if best is None or hi - lo > best[0]:
-            best = (hi - lo, transposed, patches, refs, lo, hi)
-    _, transposed, patches, refs, lo, hi = best
-    if hi <= lo:
+            best = (hi - lo, transposed, patches, lo, hi)
+    gap, transposed, patches, lo, hi = best
+    if hi < lo * ORIENT_MIN_RATIO or gap < ORIENT_MIN_GAP:
         return None, None, (f"empty and occupied squares look alike "
-                            f"(empty<={lo:.2f} occupied>={hi:.2f}): is the "
-                            "starting position fully in view?")
-    levels = {}
-    for side, rows in (("top", (0, 1)), ("bottom", (6, 7))):
-        vals = []
-        for r in rows:
-            for c in range(8):
-                mask = (np.abs(patches[r, c] - refs[(r + c) % 2])
-                        > DIFF_THRESH)
-                if mask.any():
-                    vals.append(patches[r, c][mask].mean())
-        levels[side] = float(np.mean(vals))
+                            f"(empty<={lo:.1f} occupied>={hi:.1f} gray "
+                            "levels): is the starting position fully in "
+                            "view, and the board evenly lit?")
+    # Piece brightness by side: the piece silhouette dominates each
+    # occupied patch's INNER crop, so its raw mean brightness (no
+    # diff/masking needed) already separates a white army from a black
+    # one.
+    levels = {side: float(np.mean([patches[r, c].mean()
+                                   for r in rows for c in range(8)]))
+             for side, rows in (("top", (0, 1)), ("bottom", (6, 7)))}
     if abs(levels["top"] - levels["bottom"]) < MIN_COLOR_GAP:
         return None, None, (f"cannot tell the two armies apart (brightness "
                             f"{levels['top']:.0f} vs {levels['bottom']:.0f})")

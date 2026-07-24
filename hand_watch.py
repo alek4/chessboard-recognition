@@ -26,11 +26,17 @@ Not meant to be started by hand: chess_pieces.py launches it as a
 subprocess and tears it down on exit. Running it standalone only makes
 sense while chess_pieces.py is already up (it waits for the shared
 memory to appear, then gives up).
+
+Opens its own "Hand watch" window showing exactly what it just scored
+-- the same crop chess_pieces.py sent it, with the detected box and
+confidence drawn on top when something is found. Being its own process
+this costs chess_pieces.py's own loop nothing.
 """
 
 import time
 from multiprocessing import resource_tracker, shared_memory
 
+import cv2
 import numpy as np
 
 FRAME_SHAPE = (480, 480, 3)   # must match green_corners.TEMPLATE_SIZE
@@ -46,6 +52,27 @@ IMGSZ = 320
 POLL_S = 0.005
 ATTACH_RETRIES = 200
 ATTACH_WAIT_S = 0.1
+
+WIN = "Hand watch"
+BOX_COLOR = (255, 0, 255)
+NO_HAND_COLOR = (160, 160, 160)
+
+
+def draw_result(snapshot, score, box):
+    """Debug view: the exact crop just scored, annotated with what was
+    (or wasn't) found."""
+    vis = snapshot.copy()
+    if score > 0:
+        x0, y0, x1, y1 = map(int, box)
+        cv2.rectangle(vis, (x0, y0), (x1, y1), BOX_COLOR, 2)
+        label = f"hand {score:.2f}"
+        color = BOX_COLOR
+    else:
+        label = "no hand"
+        color = NO_HAND_COLOR
+    cv2.putText(vis, label, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
+               color, 2)
+    return vis
 
 
 def attach(name):
@@ -84,6 +111,7 @@ def run():
     model.set_classes(HAND_VOCAB)
     print("Hand watcher ready.")
 
+    show_window = True
     last_id = -1
     try:
         while int(meta[1]) == 0:          # meta[1] = stop flag
@@ -102,7 +130,20 @@ def run():
             else:
                 score = x0 = y0 = x1 = y1 = 0.0
             result[:] = [frame_id, score, x0, y0, x1, y1]
+            if show_window:
+                try:
+                    cv2.imshow(WIN, draw_result(snapshot, score,
+                                                (x0, y0, x1, y1)))
+                    cv2.waitKey(1)
+                except cv2.error as e:
+                    print("Hand watch: no display, disabling its "
+                          "window:", e)
+                    show_window = False
     finally:
+        try:
+            cv2.destroyWindow(WIN)
+        except cv2.error:
+            pass
         for shm in (shm_frame, shm_meta, shm_result):
             shm.close()
 
