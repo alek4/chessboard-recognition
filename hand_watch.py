@@ -21,14 +21,22 @@ crashes, or was never started, chess_pieces.py notices the result has
 gone stale and simply falls back to its own motion-based gating -- the
 hand signal is a bonus, not a dependency.
 
-Detection is YOLO-World (the same yolov8s-worldv2.pt weights already
-downloaded once in this project): an open-vocabulary detector that
-finds "hand"/"arm" zero-shot. A plain skin-color heuristic was
-considered and rejected: wooden pieces read as skin-colored too, while
-YOLO-World's learned notion of "hand" does not confuse the two (see the
-prompt-wording benchmark that also shaped detect_pieces.py: it clears a
-real hand-over-board photo at ~0.5 confidence and scores exactly 0 on a
-hand-free board).
+Detection is YOLO-World, open-vocabulary, finding "hand"/"arm" zero-shot
+from a text prompt with no hand-specific training. A plain skin-color
+heuristic was considered and rejected: wooden pieces read as
+skin-colored too, while YOLO-World's learned notion of "hand" does not
+confuse the two (see the prompt-wording benchmark that also shaped
+detect_pieces.py: it clears a real hand-over-board photo at ~0.5
+confidence and scores exactly 0 on a hand-free board) -- but that
+benchmark was on an easy, mostly-open-palm pose. On a hand seen from
+above with fingers curled down and heavily self-occluding each other,
+the smaller yolov8s-worldv2 checkpoint can miss it completely (score
+exactly 0, not just low). Using the yolov8x-worldv2 checkpoint instead
+-- same architecture and zero-shot mechanism, just the largest/most
+capable backbone in the family -- trades ~5x the per-frame cost
+(measured ~227ms CPU-only, ~13ms on a GPU, both comfortably under
+HAND_STALE_S=1.0s) for meaningfully better recall on exactly these hard
+poses.
 
 Not meant to be started by hand: chess_pieces.py launches it as a
 subprocess and tears it down on exit. Running it standalone only makes
@@ -58,9 +66,28 @@ SHM_RESULT = "chess_hand_result"  # float64[6]: [frame_id, score, x0,y0,x1,y1]
 META_LEN = 2
 RESULT_LEN = 6
 
-HAND_VOCAB = ["hand", "arm"]
-CONF = 0.15
-IMGSZ = 320
+HAND_VOCAB = ["hand", "arm", "fingers", "human hand"]
+CONF = 0.05             # the REAL decision is chess_pieces.py's own
+                        # HAND_PRESENT_THRESH downstream; a low floor
+                        # here just avoids silently discarding a weak
+                        # (but genuine) score before it can even be
+                        # reported -- a hand seen from above, mostly
+                        # fingers with little palm showing and heavy
+                        # self-occlusion, reads much weaker than a
+                        # canonical side-on hand/fist.
+IMGSZ = 480             # closer to the canvas's native 640x480 than the
+                        # old 320 (down from a 2x shrink to a 1.33x
+                        # one) -- the yolov8-worldv2 checkpoints are
+                        # calibrated for 640, and thin fingers are
+                        # exactly the detail a heavy downscale loses
+                        # first. This process is already offloaded
+                        # specifically so extra latency here never
+                        # touches chess_pieces.py's own loop (see module
+                        # docstring), but push it to 640 only if you
+                        # confirm "Hand watch" isn't falling behind
+                        # (HAND_STALE_S=1.0 in chess_pieces.py) on your
+                        # hardware -- it roughly doubles the per-frame
+                        # cost again over 480.
 POLL_S = 0.005
 ATTACH_RETRIES = 200
 ATTACH_WAIT_S = 0.1
@@ -119,7 +146,7 @@ def run():
     result = np.ndarray((RESULT_LEN,), dtype=np.float64,
                         buffer=shm_result.buf)
 
-    model = YOLO(str(Path(__file__).with_name("yolov8s-worldv2.pt")))
+    model = YOLO(str(Path(__file__).with_name("yolov8x-worldv2.pt")))
     model.set_classes(HAND_VOCAB)
     print("Hand watcher ready.")
 
