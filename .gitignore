@@ -1,7 +1,13 @@
 .venv/
+.venv-locany/
 __pycache__/
 .claude/
 
-# YOLO-World weights used by hand_watch.py (downloaded on first run)
-*.pt
+# LocateAnything checkout and model weights (see README)
+third_party/
 weights/
+*.pt
+
+# Everything the program writes or downloads lives in data/
+data/*
+!data/board_template.png

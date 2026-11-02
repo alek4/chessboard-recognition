@@ -21,22 +21,27 @@ crashes, or was never started, chess_pieces.py notices the result has
 gone stale and simply falls back to its own motion-based gating -- the
 hand signal is a bonus, not a dependency.
 
-Detection is YOLO-World, open-vocabulary, finding "hand"/"arm" zero-shot
-from a text prompt with no hand-specific training. A plain skin-color
-heuristic was considered and rejected: wooden pieces read as
-skin-colored too, while YOLO-World's learned notion of "hand" does not
-confuse the two (see the prompt-wording benchmark that also shaped
-detect_pieces.py: it clears a real hand-over-board photo at ~0.5
-confidence and scores exactly 0 on a hand-free board) -- but that
-benchmark was on an easy, mostly-open-palm pose. On a hand seen from
-above with fingers curled down and heavily self-occluding each other,
-the smaller yolov8s-worldv2 checkpoint can miss it completely (score
-exactly 0, not just low). Using the yolov8x-worldv2 checkpoint instead
--- same architecture and zero-shot mechanism, just the largest/most
-capable backbone in the family -- trades ~5x the per-frame cost
-(measured ~227ms CPU-only, ~13ms on a GPU, both comfortably under
-HAND_STALE_S=1.0s) for meaningfully better recall on exactly these hard
-poses.
+Detection is MediaPipe's Hand Landmarker: a dedicated hand-tracking
+model (palm detector + 21-point landmark regressor per hand), not a
+generic open-vocabulary object detector like the YOLO-World/YOLOE
+approaches tried before it. That's a real trade, not a strict upgrade:
+it only ever finds an actual HAND, so a forearm resting over the board
+with no hand in frame -- which "hand"/"arm" prompted detection used to
+catch -- will not be seen here (chess_pieces.py's motion gate is the
+backstop for that case, same as when this detector is unavailable at
+all). What it trades that for: a model trained on hundreds of
+thousands of real hand images beats a zero-shot label match at actually
+recognizing a hand in the odd, self-occluding, top-down poses a piece-
+placing hand takes over a board, and it does this in a ~8MB float16
+model instead of a 100+MB checkpoint -- cheap enough to comfortably run
+every frame on CPU alone.
+
+A hand's box here is not a learned detection box but the pixel extent
+of its 21 landmarks (joint positions), padded by LANDMARK_MARGIN since
+joints sit inside the hand's true silhouette, not on its edge. The
+"score" published downstream is the handedness classifier's confidence
+(Left/Right), which only exists once a hand was found at all -- so it
+plays the same role the object detector's box confidence used to.
 
 Not meant to be started by hand: chess_pieces.py launches it as a
 subprocess and tears it down on exit. Running it standalone only makes
@@ -56,6 +61,8 @@ from multiprocessing import resource_tracker, shared_memory
 import cv2
 import numpy as np
 
+from .paths import HAND_MODEL
+
 FRAME_SHAPE = (480, 640, 3)   # fixed detection canvas (H, W, 3); the
                               # original camera frame is resized into
                               # this by chess_pieces.py, whatever the
@@ -66,28 +73,24 @@ SHM_RESULT = "chess_hand_result"  # float64[6]: [frame_id, score, x0,y0,x1,y1]
 META_LEN = 2
 RESULT_LEN = 6
 
-HAND_VOCAB = ["hand", "arm", "fingers", "human hand"]
-CONF = 0.05             # the REAL decision is chess_pieces.py's own
-                        # HAND_PRESENT_THRESH downstream; a low floor
-                        # here just avoids silently discarding a weak
-                        # (but genuine) score before it can even be
-                        # reported -- a hand seen from above, mostly
-                        # fingers with little palm showing and heavy
-                        # self-occlusion, reads much weaker than a
-                        # canonical side-on hand/fist.
-IMGSZ = 480             # closer to the canvas's native 640x480 than the
-                        # old 320 (down from a 2x shrink to a 1.33x
-                        # one) -- the yolov8-worldv2 checkpoints are
-                        # calibrated for 640, and thin fingers are
-                        # exactly the detail a heavy downscale loses
-                        # first. This process is already offloaded
-                        # specifically so extra latency here never
-                        # touches chess_pieces.py's own loop (see module
-                        # docstring), but push it to 640 only if you
-                        # confirm "Hand watch" isn't falling behind
-                        # (HAND_STALE_S=1.0 in chess_pieces.py) on your
-                        # hardware -- it roughly doubles the per-frame
-                        # cost again over 480.
+MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/"
+            "hand_landmarker/hand_landmarker/float16/latest/"
+            "hand_landmarker.task")
+NUM_HANDS = 2            # both hands can plausibly be near the board
+                         # at once (placing with one, steadying with
+                         # the other)
+CONF = 0.05              # floor passed to MediaPipe's own detection/
+                         # presence/tracking thresholds -- the REAL
+                         # decision is chess_pieces.py's own
+                         # HAND_PRESENT_THRESH downstream; keeping this
+                         # low just avoids MediaPipe silently discarding
+                         # a weak (but genuine) reading before it can
+                         # even be reported, same rationale as before.
+LANDMARK_MARGIN = 0.25   # fraction of the landmarks' own bounding-box
+                         # size added on every side -- the 21 points
+                         # are joint centers, not the hand's outer
+                         # silhouette, so the raw extent undershoots
+                         # the real fingertip/palm edges.
 POLL_S = 0.005
 ATTACH_RETRIES = 200
 ATTACH_WAIT_S = 0.1
@@ -95,6 +98,25 @@ ATTACH_WAIT_S = 0.1
 WIN = "Hand watch"
 BOX_COLOR = (255, 0, 255)
 NO_HAND_COLOR = (160, 160, 160)
+
+
+def best_hand(result, shape):
+    """Picks the higher-confidence detected hand (if any) and turns its
+    21 landmarks into a padded pixel bounding box. Returns (score, box)
+    with box=None when no hand was found."""
+    if not result.hand_landmarks:
+        return 0.0, None
+    h, w = shape[:2]
+    i = max(range(len(result.handedness)),
+            key=lambda i: result.handedness[i][0].score)
+    score = float(result.handedness[i][0].score)
+    xs = [lm.x * w for lm in result.hand_landmarks[i]]
+    ys = [lm.y * h for lm in result.hand_landmarks[i]]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    mx, my = (x1 - x0) * LANDMARK_MARGIN, (y1 - y0) * LANDMARK_MARGIN
+    box = (max(0.0, x0 - mx), max(0.0, y0 - my),
+          min(float(w), x1 + mx), min(float(h), y1 + my))
+    return score, box
 
 
 def draw_result(snapshot, score, box):
@@ -135,8 +157,12 @@ def attach(name):
 
 
 def run():
+    import urllib.request
     from pathlib import Path
-    from ultralytics import YOLO
+
+    import mediapipe as mp
+    from mediapipe.tasks import python as mp_python
+    from mediapipe.tasks.python import vision
 
     shm_frame = attach(SHM_FRAME)
     shm_meta = attach(SHM_META)
@@ -146,8 +172,19 @@ def run():
     result = np.ndarray((RESULT_LEN,), dtype=np.float64,
                         buffer=shm_result.buf)
 
-    model = YOLO(str(Path(__file__).with_name("yolov8x-worldv2.pt")))
-    model.set_classes(HAND_VOCAB)
+    model_path = HAND_MODEL
+    if not model_path.exists():
+        print("Hand watcher: downloading hand_landmarker.task ...")
+        urllib.request.urlretrieve(MODEL_URL, model_path)
+    detector = vision.HandLandmarker.create_from_options(
+        vision.HandLandmarkerOptions(
+            base_options=mp_python.BaseOptions(
+                model_asset_path=str(model_path)),
+            running_mode=vision.RunningMode.IMAGE,
+            num_hands=NUM_HANDS,
+            min_hand_detection_confidence=CONF,
+            min_hand_presence_confidence=CONF,
+            min_tracking_confidence=CONF))
     print("Hand watcher ready.")
 
     show_window = True
@@ -160,14 +197,10 @@ def run():
                 continue
             last_id = frame_id
             snapshot = frame.copy()  # may tear vs. the writer; next frame fixes it
-            r = model.predict(snapshot, imgsz=IMGSZ, conf=CONF, iou=0.5,
-                              agnostic_nms=True, max_det=5, verbose=False)[0]
-            if len(r.boxes):
-                i = int(r.boxes.conf.argmax())
-                score = float(r.boxes.conf[i])
-                x0, y0, x1, y1 = r.boxes.xyxy[i].tolist()
-            else:
-                score = x0 = y0 = x1 = y1 = 0.0
+            rgb = cv2.cvtColor(snapshot, cv2.COLOR_BGR2RGB)
+            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            score, box = best_hand(detector.detect(mp_img), snapshot.shape)
+            x0, y0, x1, y1 = box if box is not None else (0.0, 0.0, 0.0, 0.0)
             result[:] = [frame_id, score, x0, y0, x1, y1]
             if show_window:
                 try:

@@ -2,7 +2,7 @@
 Follows a real chess game in real time and labels every piece, starting
 from the known initial position.
 
-Usage: python chess_pieces.py [device] — the video source is handled by
+Usage: python main.py [device] — the video source is handled by
 camera.py.
 
 The division of labor is clean: green_corners.py OWNS the board — its
@@ -27,10 +27,10 @@ either trip the motion gate or match no legal move, so they are
 ignored; captures, castling, en passant and promotions (assumed to
 queen) are recognized by the rules, not by pixels. A change touching
 too many squares at once is treated as occlusion (an arm, not a move)
-and a move is committed only after the same reading persists for
-several evaluations once the motion stopped: an arm resting over the
-board does not produce a persistent legal reading. The last confirmed
-move is highlighted on both views (yellow = from, green = to).
+and a move is committed as soon as it is read once the board is still
+and locked (no repeated confirmation: the hand/motion gates and the
+legality check are the safeguards). The last move is highlighted on
+both views (yellow = from, green = to).
 
 An arm can rest quasi-still over the board for a moment while placing
 a piece -- still enough to slip past the motion gate above. hand_watch.py,
@@ -52,12 +52,15 @@ the raw detection for debugging.
 The only appearance analysis left is one-shot, when S is pressed on the
 starting position: the 32 empty middle squares vs the 32 occupied ones
 are used to GUESS along which axis the armies face each other and
-which side white plays from, but this guess never blocks starting the
-game -- what calibration actually needs (the reference image and the
+which side white plays from; the same empty squares' own two colors
+(a real board's dark/light checkerboard, with a1 always dark) are used
+to GUESS which file is 'a', without ever looking at what a king or
+queen looks like. None of these guesses ever block starting the game
+-- what calibration actually needs (the reference image and the
 change-detection thresholds, measured from the camera noise during the
-same capture) does not depend on getting it right. A wrong guess just
-means fixing it by hand afterward with T/W/F (see below) instead of
-redoing the capture.
+same capture) does not depend on getting them right. A wrong guess
+just means fixing it by hand afterward with T/W/F (see below) instead
+of redoing the capture.
 
 Seen from a low side camera, a piece spills onto the square behind it
 (away from the camera), lighting up extra squares. The homography
@@ -79,8 +82,7 @@ mirrored), T swaps which axis the armies face each other on, W swaps
 which side is white. U undoes the last detected move (also restoring
 its reference image) if something was misread later on.
 
-A move that keeps "confirming" without reaching CONFIRM_FRAMES, or
-that gets rejected as "ambiguous: X vs Y", still has a best guess
+A move that gets rejected as "ambiguous: X vs Y" still has a best guess
 behind it -- the safety margin just isn't fully satisfied (typically a
 camera angle where a tall piece's overhang gives a second reading
 almost as strong as the real move). Watching the board yourself
@@ -104,11 +106,15 @@ import chess
 import cv2
 import numpy as np
 
-import hand_watch as hw
-from camera import open_camera
-from green_corners import (GRID_N, TEMPLATE_MARGIN, TEMPLATE_SIZE,
+from . import hand_watch as hw
+from .correction import (EDIT_FROM, EDIT_TO, MoveEditor, frame_to_rc, pixel_to_rc,
+                         resolve_move, save_correction)
+from .paths import ROOT
+from .camera import open_camera
+from .board_tracker import (GRID_N, TEMPLATE_MARGIN, TEMPLATE_SIZE,
                            BoardTracker, board_homography, grid_ticks,
                            rectify_to_template)
+from .piece_vision import PieceVerifier
 
 # --------------------------------------------------------------- parameters
 
@@ -118,15 +124,12 @@ from green_corners import (GRID_N, TEMPLATE_MARGIN, TEMPLATE_SIZE,
 STABLE_FRAMES = 8        # still frames before evaluating a change
 MOTION_EPS = 2.0         # mean frame-to-frame diff that counts as motion
 CHANGE_THRESH = 10.0     # mean |diff| vs reference that flags a square
+SMOOTH_FRAMES = 5        # still frames whose median the red squares are computed on
 REF_FRAMES = 10          # stable frames blended into a reference image
 CAL_FRAMES = 20          # frames accumulated during calibration
 
-# An arm resting quasi-still over the board can slip past the motion
-# gate: a move is committed only after the SAME reading persists for
-# several evaluations after motion ceased (a hand's interpretation does
-# not persist, a played move does), and a change touching too many
-# squares at once is treated as occlusion, not as a move.
-CONFIRM_FRAMES = 6       # consecutive agreeing evaluations to commit
+# A change touching too many squares at once is treated as occlusion
+# (an arm over the board), not as a move.
 MAX_HOT = 6              # more changed squares than this = hand/occlusion
 
 # One-shot orientation detection on the starting position (armies axis
@@ -138,6 +141,11 @@ PATCH = 24               # normalized patch side for orientation stats
 ORIENT_MIN_GAP = 4.0     # min empty/occupied separation to trust (gray levels)
 ORIENT_MIN_RATIO = 1.4   # occupied score must be at least this x the empty one
 MIN_COLOR_GAP = 12.0     # min brightness gap between the two armies
+SQUARE_COLOR_MIN_GAP = 5.0  # min brightness gap between dark/light squares
+                            # to trust the mirrored (K/Q side) guess below
+
+SHADOW_HP_SIGMA_SQUARES = 2.0  # high-pass radius for the diff report,
+                               # in squares -- see _remove_shadows()
 
 INNER_FRACTION = 0.5     # central part of the square used everywhere --
                          # smaller than it looks like it needs to be:
@@ -217,6 +225,7 @@ HAND_COLOR = (255, 0, 255)
 
 WIN = "Chess game"
 WIN_BOARD = "Rectified board"
+WIN_DEBUG = "LocateAnything debug"
 
 # Inner slice of each template square, precomputed.
 _PAD = SQUARE * (1 - INNER_FRACTION) / 2
@@ -232,6 +241,130 @@ def prep(rect):
     """Blurred float gray of the rectified board: all diffs happen here."""
     gray = cv2.cvtColor(rect, cv2.COLOR_BGR2GRAY)
     return cv2.GaussianBlur(gray, (5, 5), 0).astype(np.float32)
+
+
+def _affine_exposure(g, ref):
+    """Global brightness/contrast: a robust straight-line fit g -> ref over
+    the play area, ignoring the blocks that disagree with it."""
+    gs = cv2.resize(g[PLAY_AREA], (32, 32), interpolation=cv2.INTER_AREA).ravel()
+    rs = cv2.resize(ref[PLAY_AREA], (32, 32), interpolation=cv2.INTER_AREA).ravel()
+    keep = np.ones(gs.size, bool)
+    a, b = 1.0, 0.0
+    for _ in range(4):
+        A = np.stack([gs[keep], np.ones(int(keep.sum()))], axis=1)
+        a, b = np.linalg.lstsq(A, rs[keep], rcond=None)[0]
+        res = np.abs(a * gs + b - rs)
+        new_keep = res <= max(5.0, 2.5 * float(np.median(res[keep])))
+        if new_keep.sum() < gs.size // 2:
+            break
+        keep = new_keep
+    return g * float(np.clip(a, 0.5, 2.0)) + float(b)
+
+
+def _gain_field(g, ref):
+    """A smooth gain field, light squares and dark squares apart, from
+    per-square medians (the median ignores a piece covering part of a
+    square, and the same piece is in both images). A square whose ratio is
+    out of line with its neighbours of the same colour -- a piece moved
+    there -- takes theirs, so the move itself stays in the difference."""
+    play, ref_play = g[PLAY_AREA], ref[PLAY_AREA]
+    side = play.shape[0] // 8
+    ratio = np.ones((8, 8), np.float32)
+    for r in range(8):
+        for c in range(8):
+            sl = (slice(r * side, (r + 1) * side), slice(c * side, (c + 1) * side))
+            ratio[r, c] = np.median(ref_play[sl]) / max(float(np.median(play[sl])), 5.0)
+    parity = (np.indices((8, 8)).sum(axis=0) % 2).astype(bool)
+    clean = ratio.copy()
+    for r in range(8):
+        for c in range(8):
+            near = [ratio[rr, cc]
+                    for rr in range(max(0, r - 2), min(8, r + 3))
+                    for cc in range(max(0, c - 2), min(8, c + 3))
+                    if parity[rr, cc] == parity[r, c] and (rr, cc) != (r, c)]
+            med = float(np.median(near))
+            if abs(ratio[r, c] - med) > 0.12:
+                clean[r, c] = med
+    size = (play.shape[1], play.shape[0])
+    pixel_parity = cv2.resize(parity.astype(np.uint8), size,
+                              interpolation=cv2.INTER_NEAREST).astype(bool)
+    field = np.ones(play.shape, np.float32)
+    for p in (False, True):
+        m = np.where(parity == p, clean, 0.0)
+        # fill the other colour from its orthogonal neighbours, all of colour p
+        for r in range(8):
+            for c in range(8):
+                if parity[r, c] != p:
+                    nb = [clean[rr, cc] for rr, cc in
+                          ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1))
+                          if 0 <= rr < 8 and 0 <= cc < 8]
+                    m[r, c] = float(np.mean(nb))
+        up = cv2.resize(np.clip(m, 0.4, 2.5).astype(np.float32), size,
+                        interpolation=cv2.INTER_CUBIC)
+        field = np.where(pixel_parity == p, up, field)
+    out = g.copy()
+    out[PLAY_AREA] = play * field
+    return out
+
+
+def match_exposure(g, ref):
+    """Maps g's lighting onto the reference's.
+
+    The camera's auto-exposure (an arm entering the frame, a light
+    switched on, one side of the room lit more) changes the gray levels
+    of the board, which lights up ALL squares of the diff. A move touches
+    2-4 squares of 64, so what most of the board agrees on is lighting,
+    not a move. Two corrections are tried -- the local gain field alone
+    (gain and gradients), and a global brightness/contrast fit followed by
+    it (offsets) -- and the one that leaves the least discrepancy over the
+    board (75th percentile of the squares: a move cannot reach it) wins."""
+    first = _gain_field(g, ref)
+    spread = float(np.percentile(square_scores(first, ref), 75))
+    if spread < 3.0:                     # already close: the usual case, half the cost
+        return first
+    candidates = [first, _gain_field(_affine_exposure(g, ref), ref)]
+    spreads = [spread, float(np.percentile(square_scores(candidates[1], ref), 75))]
+    return candidates[int(np.argmin(spreads))]
+
+
+def frame_motion(g, prev):
+    """Mean frame-to-frame change over the play area, blind to a change of
+    the overall brightness: a flickering lamp or the camera's auto-exposure
+    moves every pixel the same way, which the plain mean |difference| read
+    as the board moving and reset the 'still' count."""
+    d = g[PLAY_AREA] - prev[PLAY_AREA]
+    return float(np.abs(d - np.median(d)).mean())
+
+
+class HotDebouncer:
+    """The red squares of one frame flicker with the light. A square is red
+    only when it is in at least `votes` of the last `window` frames, and a
+    frame that lights up more than `max_squares` squares at once is an
+    exposure transient and is not counted at all (the previous answer holds).
+    A real move lights the same squares frame after frame, so it costs about
+    two frames (0.1 s)."""
+
+    def __init__(self, window=4, votes=3, max_squares=24):
+        self.window, self.votes, self.max_squares = window, votes, max_squares
+        self.history = deque(maxlen=window)
+        self.current = []
+        self.skipped = 0
+
+    def update(self, hot):
+        if len(hot) > self.max_squares:
+            self.skipped += 1
+            return self.current
+        self.history.append(set(hot))
+        counts = {}
+        for h in self.history:
+            for sq in h:
+                counts[sq] = counts.get(sq, 0) + 1
+        self.current = sorted(sq for sq, n in counts.items() if n >= self.votes)
+        return self.current
+
+    def reset(self):
+        self.history.clear()
+        self.current = []
 
 
 def square_scores(g, ref, boxes=None):
@@ -371,8 +504,8 @@ class HandWatcher:
                                          buffer=shm_r.buf)
             self.meta_arr[:] = 0
             self.result_arr[:] = 0
-            script = Path(__file__).with_name("hand_watch.py")
-            self.proc = subprocess.Popen([sys.executable, str(script)])
+            self.proc = subprocess.Popen(
+                [sys.executable, "-m", "chessvision.hand_watch"], cwd=ROOT)
             self.last_result_time = time.time()
             self.available = True
         except Exception as e:
@@ -458,13 +591,24 @@ def draw_hand_quad(img, H, box):
 
 def detect_orientation(rect):
     """From the STARTING position image: along which template axis the
-    armies face each other and which side white plays from. Returns
-    (transposed, white_at_bottom, warning): this is a best-effort GUESS
-    used to preset the T/W/F manual toggles -- it never blocks
-    calibration, so a wrong guess just means fixing one of those keys
-    before the first move, not redoing the whole capture. `warning` is
-    non-empty when the image gave a weak signal (worth a second look at
-    the labels), but transposed/white_at_bottom are always usable."""
+    armies face each other, which side white plays from, and which
+    file is 'a' (mirrored). Returns (transposed, white_at_bottom,
+    mirrored, warning): this is a best-effort GUESS used to preset the
+    T/W/F manual toggles -- it never blocks calibration, so a wrong
+    guess just means fixing one of those keys before the first move,
+    not redoing the whole capture. `warning` is non-empty when the
+    image gave a weak signal (worth a second look at the labels), but
+    the three guesses are always usable.
+
+    The mirrored guess uses the one fact about a real chess board that
+    doesn't require recognizing any piece: a1 is always a DARK square.
+    The 4 empty middle rows (same ones used for the empty/occupied
+    split above) give the two square colors' actual brightness without
+    any piece in the way; whichever of the two candidate file
+    assignments would put a1 on the darker-measured color is the real
+    one -- no shape/identity recognition involved, just which of the
+    checkerboard's two colors reads darker in this photo, same idea as
+    the white/black army brightness check below."""
     gray = prep(rect)
     raw = {(r, c): cv2.resize(gray[INNER[r, c]], (PATCH, PATCH))
            for r in range(8) for c in range(8)}
@@ -501,7 +645,27 @@ def detect_orientation(rect):
         warning = (f"cannot tell the two armies apart (brightness "
                   f"{levels['top']:.0f} vs {levels['bottom']:.0f}) -- "
                   "check the piece labels, fix with T/W/F if needed")
-    return transposed, levels["bottom"] > levels["top"], warning
+    white_at_bottom = levels["bottom"] > levels["top"]
+
+    # Dark/light square brightness, from the same empty middle rows,
+    # grouped by board-space parity (r + c) % 2 -- square_map() always
+    # lands a1 on parity 1 when mirrored=False and parity 0 when
+    # mirrored=True, regardless of white_at_bottom (checked directly
+    # against square_map's own math, not re-derived by hand here).
+    # Whichever parity measures darker is a1's parity; picking
+    # `mirrored` to match tells the two file assignments apart without
+    # ever looking at what a king or queen looks like.
+    sq_level = {p: float(np.mean([patches[r, c] for r in range(2, 6)
+                                  for c in range(8) if (r + c) % 2 == p]))
+               for p in (0, 1)}
+    dark_parity = min(sq_level, key=sq_level.get)
+    mirrored = dark_parity == 0
+    sq_gap = abs(sq_level[0] - sq_level[1])
+    if not warning and sq_gap < SQUARE_COLOR_MIN_GAP:
+        warning = (f"dark and light squares look alike (gap {sq_gap:.1f} "
+                  "gray levels) -- check K/Q are on the right side, "
+                  "fix with F if needed")
+    return transposed, white_at_bottom, mirrored, warning
 
 
 def square_map(transposed, white_at_bottom, mirrored):
@@ -771,7 +935,8 @@ def piece_labels(board, sqmap):
     return labels
 
 
-HL_COLORS = {"from": (0, 210, 230), "to": (60, 200, 0)}  # BGR
+HL_COLORS = {"from": (0, 210, 230), "to": (60, 200, 0),   # BGR
+             "edit_from": EDIT_FROM, "edit_to": EDIT_TO}
 HL_ALPHA = 0.35
 
 
@@ -809,6 +974,82 @@ def draw_board_view(view, labels, hot, boxes=None, highlights=()):
             put_label(view, text, CENTERS[r, c], text[0])
 
 
+DIFF_WIN = "Square diff (last move)"
+
+
+def _remove_shadows(g):
+    """High-pass version of a rectified gray image: subtracts a heavily
+    blurred copy of itself. A shadow (hand, arm, changing light) is a
+    large, smooth, slow-varying blob spanning many squares -- exactly
+    what a wide Gaussian blur captures -- while a piece's silhouette is
+    sharp detail at the scale of a single square. Subtracting the blurred
+    version cancels the former and keeps the latter, so the diff below
+    reflects what actually sits on each square rather than how it's lit."""
+    sigma = SHADOW_HP_SIGMA_SQUARES * SQUARE
+    return g - cv2.GaussianBlur(g, (0, 0), sigmaX=sigma)
+
+
+def square_diff_report(before, after, boxes, inv_map, label):
+    """Prints and displays, for every square, how much it changed
+    between the position before and after a just-committed move -- the
+    same idea move detection uses (mean |diff| per square), just
+    reported for all 64 squares instead of only the ones that crossed
+    the change threshold. `after` is re-aligned to `before` first, same
+    as move detection does, and both are run through _remove_shadows()
+    first so a shadow sweeping across the board isn't mistaken for a
+    change to every square it crosses."""
+    aligned, _ = align_to(after, before)
+    if aligned is None:
+        aligned = after
+    hp_before, hp_after = _remove_shadows(before), _remove_shadows(aligned)
+    scores = square_scores(hp_after, hp_before, boxes)
+
+    print(f"Square changes after {label} (mean |diff|, shadow-filtered):")
+    for rank in range(7, -1, -1):
+        row = [f"{chess.square_name(chess.square(file, rank))}:"
+               f"{scores[inv_map[chess.square(file, rank)]]:5.1f}"
+               for file in range(8)]
+        print("  " + " ".join(row))
+
+    def panel(img, title):
+        bgr = cv2.cvtColor(np.clip(img, 0, 255).astype(np.uint8),
+                           cv2.COLOR_GRAY2BGR)
+        t = grid_ticks().astype(int)
+        for v in t:
+            cv2.line(bgr, (t[0], v), (t[-1], v), (0, 200, 255), 1)
+            cv2.line(bgr, (v, t[0]), (v, t[-1]), (0, 200, 255), 1)
+        cv2.putText(bgr, title, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                    (0, 255, 255), 2)
+        return bgr
+
+    # Per-square solid fill (not a raw pixel heatmap): scores are only
+    # meaningful averaged over a square anyway, and filling avoids
+    # painting the board's decorative border with leftover high-
+    # frequency noise the way a pixel-level heatmap would.
+    cmap = cv2.applyColorMap(np.arange(256, dtype=np.uint8).reshape(1, 256),
+                             cv2.COLORMAP_JET).reshape(256, 3)
+    cap = max(float(scores.max()), 1.0)
+    heat = np.zeros((TEMPLATE_SIZE, TEMPLATE_SIZE, 3), np.uint8)
+    for r in range(8):
+        for c in range(8):
+            x0, y0, s = square_rect(r, c)
+            color = cmap[int(np.clip(scores[r, c] / cap * 255, 0, 255))]
+            cv2.rectangle(heat, (x0, y0), (x0 + s, y0 + s),
+                         color.tolist(), -1)
+    t = grid_ticks().astype(int)
+    for v in t:
+        cv2.line(heat, (t[0], v), (t[-1], v), (0, 200, 255), 1)
+        cv2.line(heat, (v, t[0]), (v, t[-1]), (0, 200, 255), 1)
+    for r in range(8):
+        for c in range(8):
+            put_label(heat, f"{scores[r, c]:.0f}", CENTERS[r, c], "w")
+    cv2.putText(heat, f"DIFF ({label})", (8, 20), cv2.FONT_HERSHEY_SIMPLEX,
+                0.6, (255, 255, 255), 2)
+
+    cv2.imshow(DIFF_WIN, np.hstack(
+        [panel(before, "BEFORE"), panel(aligned, "AFTER"), heat]))
+
+
 def fill_squares_frame(frame, H, highlights):
     """Projects the highlighted squares into the camera frame and
     alpha-fills them there too."""
@@ -827,9 +1068,31 @@ def fill_squares_frame(frame, H, highlights):
 # ---------------------------------------------------------------- main loop
 
 
+def _vision_case(verifier, game, sqmap, hot):
+    """The vision's own record of this change (pictures + report), if any."""
+    try:
+        folder = verifier.save_case(game, sqmap, hot, "corrected by hand")
+        return folder.name if folder else None
+    except Exception:
+        return None
+
+
 def main():
-    cap = open_camera(sys.argv[1] if len(sys.argv) > 1 else None)
+    positional = [a for a in sys.argv[1:] if not a.startswith("--")]
+    cap = open_camera(positional[0] if positional else None)
     tracker = BoardTracker()   # the board is green_corners' business
+    # --verify: independent check of the position with LocateAnything
+    # (piece_vision.py); a separate process, like the hand detector.
+    # --vision-moves: the model also reads WHICH move was played (implies
+    # --verify's process); the image diff keeps deciding WHEN. In this mode
+    # each look is a single fast pass and looking stops as soon as the move
+    # is decided.
+    vision_moves = "--vision-moves" in sys.argv
+    verifier = PieceVerifier(vision=vision_moves,
+                             trace="--vision-trace" in sys.argv)
+    if "--verify" in sys.argv or vision_moves:
+        verifier.start()
+    last_alarm = ()                       # last piece-check alarm printed
 
     cal_shots = None                      # frames accumulated by calibration
     game = None                           # chess.Board() once calibrated
@@ -839,6 +1102,7 @@ def main():
     reference = None                      # gray image of the last position
     motion_eps, change_thresh = MOTION_EPS, CHANGE_THRESH
     prev_gray = None                      # previous rectified gray
+    hot_filter = HotDebouncer()           # steadies the red squares
     stable = 0                            # consecutive still frames
     recent = deque(maxlen=REF_FRAMES)     # last still frames (next reference)
     undo = []                             # (board copy, reference) stack
@@ -852,6 +1116,9 @@ def main():
     candidate = None                      # (move, score) offered for Y
     hand = HandWatcher()
     hand.start()
+    editor = MoveEditor()                 # E: fix a move by hand (correction.py)
+    tpl_from_frame = None                 # camera pixel -> template pixel
+    entry_snapshot = None                 # (frame, board) when E was pressed
 
     def commit(move, sc):
         """Applies `move` right now: shared by the automatic
@@ -860,24 +1127,83 @@ def main():
         confirmed move."""
         nonlocal reference, last_move, last_hl, stable, pending_move
         nonlocal pending_count, note, candidate
-        undo.append((game.copy(), reference))
+        undo.append((game.copy(), reference, last_hl, last_move))
+        if not move:
+            # Move.null(): the side to move was out of sync -- the move it
+            # should have made was never seen. Only the turn is corrected.
+            game.push(move)
+            verifier.committed()
+            print("Turn corrected: a move by the other side was missed")
+            return
         san = game.san(move)
         n = game.fullmove_number
         dots = "." if game.turn else "..."
         last_move = f"{n}{dots}{san}"
         last_hl = [(inv_map[move.from_square], "from"),
                    (inv_map[move.to_square], "to")]
+        old_reference = reference
         game.push(move)
+        verifier.committed()
         reference = np.median(np.stack(recent), axis=0) if recent else g
+        square_diff_report(old_reference, reference, boxes, inv_map, last_move)
         stable = 0
         recent.clear()
+        hot_filter.reset()                 # the reference changed: no red square carries over
         pending_move, pending_count = None, 0
         candidate = None
         note = ""
         print("Move:", last_move, f"(score {sc:.1f})")
 
+    def apply_correction(from_rc, to_rc):
+        """The user named the move by hand: register the evidence, then fix
+        the game (add the missed move, or replace the wrong last one)."""
+        nonlocal game, reference, last_hl, last_move, note
+        plan = resolve_move(game, [u[0] for u in undo],
+                            sqmap[from_rc], sqmap[to_rc])
+        if plan is None:
+            note = "edit: not a legal move here, try again"
+            print("Edit move:", note)
+            return False
+        kind, move = plan
+        before = undo[-1][0] if kind == "replace" else game
+        replaced = game.peek() if kind == "replace" else None
+        try:
+            ga = match_exposure(g, reference)
+            scores = square_scores(ga, reference, boxes)
+        except Exception:
+            scores = None
+        folder = save_correction(
+            kind=kind, move=move, game=game, before=before, replaced=replaced,
+            raw=raw, rect=rect, entry=entry_snapshot, reference=reference,
+            scores=scores, hot=hot, sqmap=sqmap,
+            vision_report=getattr(verifier, "_last_report", ""),
+            extra={"orientation": list(orient), "mirrored": mirrored,
+                   "note": note, "candidate": (candidate[0].uci()
+                                               if candidate and candidate[0] else None),
+                   "hand_present": bool(hand_present),
+                   "vision_case": _vision_case(verifier, game, sqmap, hot)})
+        if kind == "replace":
+            game, reference, last_hl, last_move = undo.pop()
+        commit(move, 0.0)
+        note = (f"corrected by hand: {last_move}" if kind == "add" else
+                f"corrected by hand: {before.san(replaced)} -> {last_move}")
+        print(f"Edit move: {note} (evidence: {folder.relative_to(ROOT)})")
+        return True
+
     cv2.namedWindow(WIN)
-    cv2.setMouseCallback(WIN, tracker.on_mouse)
+    cv2.namedWindow(WIN_BOARD)
+
+    def on_game_mouse(event, x, y, flags=0, param=None):
+        if editor.active:
+            editor.mouse(event, frame_to_rc(x, y, tpl_from_frame))
+        else:
+            tracker.on_mouse(event, x, y, flags, param)
+
+    def on_board_mouse(event, x, y, flags=0, param=None):
+        editor.mouse(event, pixel_to_rc(x, y))
+
+    cv2.setMouseCallback(WIN, on_game_mouse)
+    cv2.setMouseCallback(WIN_BOARD, on_board_mouse)
 
     try:
         while True:
@@ -893,6 +1219,9 @@ def main():
                                               hw.FRAME_SHAPE[0]))
             hand_detected, hand_box_raw, _ = hand.push(detect_frame)
 
+            # The tracker draws on `frame`: the piece verifier needs the
+            # clean image.
+            raw = frame.copy()
             corners, track_status = tracker.update(frame)
 
             hot, labels = [], None
@@ -912,7 +1241,9 @@ def main():
                 # pipeline restarts when the tracker re-acquires.
                 prev_gray, stable = None, 0
                 recent.clear()
+                hot_filter.reset()
                 candidate = None
+                tpl_from_frame = None
                 if cal_shots is not None:
                     cal_shots = None
                     game_status = "calibration aborted: board lost"
@@ -944,7 +1275,8 @@ def main():
                         # noise thresholds below are what actually
                         # matter for move detection, and don't depend
                         # on guessing the starting position right.
-                        transposed, wab, warning = detect_orientation(median)
+                        transposed, wab, mirrored, warning = \
+                            detect_orientation(median)
                         orient = (transposed, wab)
                         sqmap = square_map(transposed, wab, mirrored)
                         inv_map = {sq: rc for rc, sq in sqmap.items()}
@@ -953,6 +1285,10 @@ def main():
                         candidate = None
                         game = chess.Board()
                         reference = prep(median)
+                        # the position is known: let the model-based reader
+                        # measure how it maps pieces to squares (a few
+                        # seconds, dropped as soon as anything moves)
+                        verifier.start_calibration(game, sqmap)
                         # Noise floor -> thresholds: the position did not
                         # change during calibration, so any diff is noise.
                         grays = [prep(s) for s in cal_shots]
@@ -962,8 +1298,7 @@ def main():
                         change_thresh = max(CHANGE_THRESH,
                                             float(np.percentile(noise, 99))
                                             * 3.0)
-                        inst = [np.abs(a[PLAY_AREA] - b[PLAY_AREA]).mean()
-                                for a, b in zip(grays, grays[1:])]
+                        inst = [frame_motion(a, b) for a, b in zip(grays, grays[1:])]
                         motion_eps = max(MOTION_EPS,
                                          float(np.percentile(inst, 95)) * 3.0)
                         undo.clear()
@@ -974,8 +1309,10 @@ def main():
                                 (True, True): "right", (True, False): "left"}[
                                     (transposed, wab)]
                         print(f"Calibrated: white plays from the {side} of "
-                              f"the rectified view | change>{change_thresh:.1f}"
-                              f" motion>{motion_eps:.1f}")
+                              f"the rectified view, files "
+                              f"{'mirrored' if mirrored else 'as seen'} | "
+                              f"change>{change_thresh:.1f} motion>"
+                              f"{motion_eps:.1f}")
                         if warning:
                             print("Orientation guess is unsure:", warning)
                         cal_shots = None
@@ -983,10 +1320,11 @@ def main():
                 elif game is not None:
                     # ------------------- move detection ---------------------
                     if prev_gray is not None:
-                        inst = np.abs(g[PLAY_AREA] - prev_gray[PLAY_AREA]).mean()
+                        inst = frame_motion(g, prev_gray)
                         if inst > motion_eps or hand_present:
                             stable = 0
                             recent.clear()
+                            hot_filter.reset()
                             # Confirmations must all come AFTER the hand left.
                             pending_move, pending_count = None, 0
                             candidate = None
@@ -1001,13 +1339,20 @@ def main():
                     settled = (tracker.locked_corners is not None
                                or not tracker.lock_enabled)
                     if (settled and stable >= STABLE_FRAMES
-                            and reference is not None):
-                        ga, off = align_to(g, reference)
+                            and reference is not None and not editor.active):
+                        # Banding and flicker move from frame to frame; the median
+                        # of the last still frames does not (a move, being
+                        # still, stays): the diff is taken on that.
+                        g_eval = (np.median(np.stack(list(recent)[-SMOOTH_FRAMES:]),
+                                            axis=0).astype(np.float32)
+                                  if len(recent) >= 3 else g)
+                        ga, off = align_to(g_eval, reference)
                         if ga is None:
                             note = f"view off by {off:.1f}px"
                             ga = g
                             scores = None
                         else:
+                            ga = match_exposure(ga, reference)
                             scores = square_scores(ga, reference, boxes)
                         shadows = (shadow_squares(game, sqmap, box_shift)
                                   if scores is not None else {})
@@ -1022,25 +1367,60 @@ def main():
                                 if scores[r, c] * (SHADOW_FACTOR
                                     if sqmap[r, c] in shadows else 1.0)
                                     >= change_thresh])
+                        # flickering light must not flicker the red squares
+                        hot = hot_filter.update(hot) if scores is not None else []
+                        # --vision-moves: the image diff above still says
+                        # WHEN (hands, motion, lock gates are unchanged);
+                        # LocateAnything says WHICH move. It is consulted
+                        # on every still frame, not only when a square
+                        # lit up: its "no move" hypothesis keeps a quiet
+                        # board quiet, and it also catches the low-contrast
+                        # moves the image diff cannot see.
+                        use_vision = vision_moves and verifier.available
                         if hot:
-                            sq_score = {sqmap[rc]: float(scores[rc])
-                                        for rc in sqmap}
+                            plies = None
+                            if use_vision:
+                                # Most of the board "changed" (light, an
+                                # arm, a shadow): the diff cannot say
+                                # WHERE a move was, so it is left out
+                                # and the model alone reads. If the model
+                                # sees the game's position on the board,
+                                # the light is all that changed: the
+                                # reference image is refreshed.
+                                wide = len(hot) > MAX_HOT
+                                if wide and verifier.position_matches(game, sqmap):
+                                    reference = (np.median(np.stack(recent),
+                                                           axis=0)
+                                                 if recent else g)
+                                    print(f"Lighting changed ({len(hot)} "
+                                          "squares): reference refreshed")
+                                    why = "lighting changed: reference refreshed"
+                                    move, sc, guess = None, 0.0, None
+                                else:
+                                    # one move, or up to three when moves
+                                    # were missed
+                                    plies, sc, why, guess = verifier.read_move(
+                                        game, sqmap, () if wide else hot)
+                                    move = plies[0] if plies else None
+                            else:
+                                sq_score = {sqmap[rc]: float(scores[rc])
+                                            for rc in sqmap}
 
-                            def edge_probe(sq, sign):
-                                """One square's reading on the edge
-                                shifted by `sign * box_shift` -- sign=-1
-                                probes back toward a specific neighbour
-                                instead of sample_boxes()'s fixed away-
-                                from-camera direction. See
-                                resolve_edge_ambiguity()."""
-                                r, c = inv_map[sq]
-                                box = square_box(r, c, sign * box_shift)
-                                return float(np.abs(ga[box]
-                                                    - reference[box]).mean())
+                                def edge_probe(sq, sign):
+                                    """One square's reading on the edge
+                                    shifted by `sign * box_shift` --
+                                    sign=-1 probes back toward a specific
+                                    neighbour instead of sample_boxes()'s
+                                    fixed away-from-camera direction. See
+                                    resolve_edge_ambiguity()."""
+                                    r, c = inv_map[sq]
+                                    box = square_box(r, c, sign * box_shift)
+                                    return float(np.abs(ga[box]
+                                                        - reference[box]).mean())
 
-                            move, sc, why, guess = find_move(
-                                game, sq_score, change_thresh, shadows,
-                                overhang, edge_probe)
+                                move, sc, why, guess = find_move(
+                                    game, sq_score, change_thresh, shadows,
+                                    overhang, edge_probe)
                             # Whatever the outcome, keep the best guess
                             # around: Y lets the user commit it by hand
                             # instead of waiting for a cleaner read that
@@ -1060,20 +1440,16 @@ def main():
                                 # move can legitimately light up more than
                                 # MAX_HOT squares.
                                 note = (f"{len(hot)} squares changed (hand?)"
-                                       if len(hot) > MAX_HOT else why) + \
-                                       (" | Y to confirm" if guess else "")
+                                       if len(hot) > MAX_HOT and not use_vision
+                                       else why)
                                 pending_move, pending_count = None, 0
-                            elif move != pending_move:
-                                pending_move, pending_count = move, 1
-                                note = (f"confirming {game.san(move)} "
-                                        f"(1/{CONFIRM_FRAMES}, or Y now)")
-                            elif pending_count + 1 < CONFIRM_FRAMES:
-                                pending_count += 1
-                                note = (f"confirming {game.san(move)} "
-                                        f"({pending_count}/{CONFIRM_FRAMES}"
-                                        ", or Y now)")
                             else:
-                                commit(move, sc)
+                                # A move found is a move played: no waiting
+                                # for the same reading to repeat.
+                                for m in (plies if use_vision else [move]):
+                                    commit(m, sc)
+                        elif use_vision:
+                            note = ""      # nothing flagged: nothing to explain
 
                     moving = ("..." if stable < STABLE_FRAMES
                               else "still" if settled else "waiting for lock")
@@ -1087,6 +1463,23 @@ def main():
                         game_status = f"game over ({game.result()})"
                     labels = piece_labels(game, sqmap)
 
+                    if verifier.available:
+                        gate = ("hand over board" if hand_present
+                                else "board moving" if stable < STABLE_FRAMES
+                                else "waiting for the tracker lock" if not settled
+                                else "")
+                        verifier.update(raw, corners, not gate, game.fen(),
+                                        hot, gate)
+                        cv2.imshow(WIN_DEBUG, verifier.render_debug(
+                            game, sqmap, hot))
+                        check, alarm = verifier.report(game, sqmap)
+                        if check:
+                            game_status += " | " + check
+                        if alarm != last_alarm:
+                            last_alarm = alarm
+                            if alarm:
+                                print("Piece check:", check)
+
                 else:
                     game_status = ("set up the START position and press S")
 
@@ -1094,14 +1487,16 @@ def main():
                     game_status += " | hand over board"
 
                 H = board_homography(corners)
+                tpl_from_frame = np.linalg.inv(H)
+                shown_hl = list(last_hl) + editor.highlights()
                 view = rect.copy()
-                draw_board_view(view, labels, hot, boxes, last_hl)
+                draw_board_view(view, labels, hot, boxes, shown_hl)
                 if hand_box is not None:
                     draw_hand_quad(view, np.linalg.inv(H), hand_box)
                 cv2.imshow(WIN_BOARD, view)
                 draw_hand_box(frame, hand_box)
-                if labels or last_hl:
-                    fill_squares_frame(frame, H, last_hl)
+                if labels or shown_hl:
+                    fill_squares_frame(frame, H, shown_hl)
                     if labels:
                         pts = cv2.perspectiveTransform(
                             CENTERS.reshape(-1, 1, 2), H).reshape(GRID_N,
@@ -1111,6 +1506,8 @@ def main():
 
             cv2.putText(frame, track_status, (10, 25),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+            if editor.active:
+                game_status = editor.status() + (f" | {note}" if note else "")
             if game_status:
                 cv2.putText(frame, game_status, (10, 52),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, (180, 255, 180), 2)
@@ -1121,21 +1518,48 @@ def main():
                 break
             if key == ord("s") and corners is not None and cal_shots is None:
                 cal_shots = []
+            elif key == ord("e") and game is not None:
+                if editor.toggle():
+                    note = ""
+                    entry_snapshot = ((raw, rect) if corners is not None
+                                      else None)
+                    print("Edit move: ON -- drag or click the move's squares")
+                else:
+                    print("Edit move: off")
+            elif key == 27 and editor.active:
+                editor.toggle(False)
+                print("Edit move: off")
             elif key == ord("y") and candidate is not None:
                 # Manual override: commit the best-guess move right
                 # now, whether it was still confirming or rejected as
                 # ambiguous -- the human watching the board is the
                 # final authority.
                 commit(*candidate)
+            elif (ord("1") <= key <= ord("6") and vision_moves
+                    and verifier.available and game is not None):
+                # Register hypothesis N of the LocateAnything debug panel: for
+                # a move the picture cannot settle (a square hidden behind a
+                # tall piece), where you can see which one it was.
+                chosen = verifier.ranked_plies(game, key - ord("1"))
+                if chosen is None:
+                    print("Hypothesis keys: the ranking is not for this position")
+                elif not chosen:
+                    print("Hypothesis keys: that one is 'no move'")
+                else:
+                    print(f"Registered by hand: hypothesis {key - ord('0')}")
+                    verifier.save_case(game, sqmap, hot,
+                                       f"registered by hand: hypothesis {key - ord('0')}")
+                    for m in chosen:
+                        commit(m, 0.0)
+            elif key == ord("v") and verifier.available:
+                verifier.look_again()
             elif key == ord("u") and undo:
-                game, reference = undo.pop()
+                game, reference, last_hl, last_move = undo.pop()
                 stable = 0
                 recent.clear()
                 pending_move, pending_count = None, 0
                 candidate = None
-                last_hl = []
-                last_move = "undone"
-                print("Last move undone")
+                print("Move undone, back to:", last_move or "start position")
             elif key == ord("f") and game is not None and not game.move_stack:
                 mirrored = not mirrored
                 sqmap = square_map(*orient, mirrored)
@@ -1155,8 +1579,14 @@ def main():
                 inv_map = {sq: rc for rc, sq in sqmap.items()}
                 print("White/black side swapped")
 
+            if editor.active:
+                chosen = editor.take()
+                if chosen and corners is not None and apply_correction(*chosen):
+                    editor.toggle(False)
+
     finally:
         hand.stop()
+        verifier.stop()
         cap.release()
         cv2.destroyAllWindows()
 

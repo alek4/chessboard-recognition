@@ -2,7 +2,7 @@
 Tracks a chessboard (or any textured planar surface) in the webcam stream,
 learning its appearance from the 4 corners clicked with the mouse.
 
-Usage: python green_corners.py [device]  — the video source is handled by
+Usage: python -m chessvision.board_tracker [device]  — the video source is handled by
 camera.py: the cable webcam (device 0) by default, an explicit device
 index overrides it.
 
@@ -49,11 +49,12 @@ import cv2
 import numpy as np
 from pathlib import Path
 
-from camera import open_camera
+from .camera import open_camera
+from .paths import BOARD_TEMPLATE
 
 # --------------------------------------------------------------- parameters
 
-TEMPLATE_FILE = Path(__file__).with_name("board_template.png")
+TEMPLATE_FILE = BOARD_TEMPLATE
 TEMPLATE_SIZE = 480
 TEMPLATE_MARGIN = 60     # also captures the frame around the corners
 LEARN_FRAMES = 30        # frames accumulated during learning
