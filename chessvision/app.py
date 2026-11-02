@@ -109,6 +109,7 @@ import numpy as np
 from . import hand_watch as hw
 from .correction import (EDIT_FROM, EDIT_TO, MoveEditor, frame_to_rc, pixel_to_rc,
                          resolve_move, save_correction)
+from . import ui
 from .paths import ROOT
 from .camera import open_camera
 from .board_tracker import (GRID_N, TEMPLATE_MARGIN, TEMPLATE_SIZE,
@@ -961,17 +962,14 @@ def draw_board_view(view, labels, hot, boxes=None, highlights=()):
     boxes = boxes or INNER
     for (r, c), kind in highlights:
         fill_square(view, r, c, HL_COLORS[kind])
-    t = grid_ticks().astype(int)
-    for v in t:
-        cv2.line(view, (t[0], v), (t[-1], v), (0, 200, 255), 1)
-        cv2.line(view, (v, t[0]), (v, t[-1]), (0, 200, 255), 1)
+    ui.draw_grid(view, grid_ticks())
     for r, c in hot:
         y, x = boxes[r, c]
-        cv2.rectangle(view, (x.start - 4, y.start - 4),
-                      (x.stop + 4, y.stop + 4), (0, 0, 255), 2)
+        ui.outline_square(view, x.start - 4, y.start - 4,
+                          x.stop + 4, y.stop + 4, ui.DANGER)
     if labels:
         for (r, c), text in labels.items():
-            put_label(view, text, CENTERS[r, c], text[0])
+            ui.draw_piece(view, text, CENTERS[r, c])
 
 
 DIFF_WIN = "Square diff (last move)"
@@ -1119,6 +1117,9 @@ def main():
     editor = MoveEditor()                 # E: fix a move by hand (correction.py)
     tpl_from_frame = None                 # camera pixel -> template pixel
     entry_snapshot = None                 # (frame, board) when E was pressed
+    clicked_keys = []                     # keys sent by the panel's buttons
+    san_cache = (-1, [], "")              # move count, SAN list, board it is for
+    hand_now = False                      # a hand is over the board right now
 
     def commit(move, sc):
         """Applies `move` right now: shared by the automatic
@@ -1200,7 +1201,37 @@ def main():
             tracker.on_mouse(event, x, y, flags, param)
 
     def on_board_mouse(event, x, y, flags=0, param=None):
+        if x >= TEMPLATE_SIZE:        # the side panel: a button is a key
+            if event == cv2.EVENT_LBUTTONDOWN:
+                key = ui.hit_button(x, y, TEMPLATE_SIZE)
+                if key is not None:
+                    clicked_keys.append(key)
+            return
         editor.mouse(event, pixel_to_rc(x, y))
+
+    def panel_info():
+        """What the side panel shows, from the state of the loop."""
+        nonlocal san_cache
+        if game is None:
+            return {"game": False, "editing": editor.active, "note": note,
+                    "moves": [], "edit_hint": editor.status(), "over": "",
+                    "white_to_move": True, "state": "", "state_color": ui.MUTED}
+        if san_cache[0] != len(game.move_stack) or san_cache[2] != game.board_fen():
+            b, sans = chess.Board(), []
+            for m in game.move_stack:
+                sans.append(b.san(m) if m else "--")
+                b.push(m)
+            san_cache = (len(game.move_stack), sans, game.board_fen())
+        if hand_now:
+            state, color = "hand over board", ui.WARN
+        elif stable < STABLE_FRAMES:
+            state, color = "board moving", ui.WARN
+        else:
+            state, color = "watching", ui.OK
+        return {"game": True, "white_to_move": game.turn, "state": state,
+                "state_color": color, "note": note, "moves": san_cache[1],
+                "editing": editor.active, "edit_hint": editor.status(),
+                "over": f"Game over {game.result()}" if game.is_game_over() else ""}
 
     cv2.setMouseCallback(WIN, on_game_mouse)
     cv2.setMouseCallback(WIN_BOARD, on_board_mouse)
@@ -1231,7 +1262,7 @@ def main():
             # this permissive is deliberate; requiring it to overlap
             # the tracked board quad added a coordinate mapping that
             # could itself go wrong for no real benefit here.
-            hand_present = hand_detected
+            hand_present = hand_now = hand_detected
             hand_box = (scale_box(hand_box_raw, frame.shape[1] / hw.FRAME_SHAPE[1],
                                   frame.shape[0] / hw.FRAME_SHAPE[0])
                        if hand_box_raw is not None else None)
@@ -1493,7 +1524,7 @@ def main():
                 draw_board_view(view, labels, hot, boxes, shown_hl)
                 if hand_box is not None:
                     draw_hand_quad(view, np.linalg.inv(H), hand_box)
-                cv2.imshow(WIN_BOARD, view)
+                cv2.imshow(WIN_BOARD, ui.compose(view, panel_info()))
                 draw_hand_box(frame, hand_box)
                 if labels or shown_hl:
                     fill_squares_frame(frame, H, shown_hl)
@@ -1502,18 +1533,16 @@ def main():
                             CENTERS.reshape(-1, 1, 2), H).reshape(GRID_N,
                                                                   GRID_N, 2)
                         for (r, c), text in labels.items():
-                            put_label(frame, text, pts[r, c], text[0])
+                            ui.draw_piece(frame, text, pts[r, c], 11)
 
-            cv2.putText(frame, track_status, (10, 25),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
             if editor.active:
                 game_status = editor.status() + (f" | {note}" if note else "")
-            if game_status:
-                cv2.putText(frame, game_status, (10, 52),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (180, 255, 180), 2)
+            ui.status_bar(frame, track_status, game_status, editor.active)
             cv2.imshow(WIN, frame)
 
             key = cv2.waitKey(1) & 0xFF
+            if key == 255 and clicked_keys:
+                key = clicked_keys.pop(0)
             if key == ord("q"):
                 break
             if key == ord("s") and corners is not None and cal_shots is None:
