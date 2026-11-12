@@ -59,7 +59,7 @@ class Reading:
     """One call of PieceVerifier.read_move on a rebuilt observation."""
 
     def __init__(self, fen, played, flagged, looks=2, turn_out_of_sync=False,
-                 weak_ok=True, fresh=(), **kw):
+                 weak_ok=True, fresh=(), soft_hot=(), spill=None, strong=(), **kw):
         self.game = chess.Board(fen)
         real = self.game.copy()
         if turn_out_of_sync:
@@ -74,7 +74,9 @@ class Reading:
         self.v._ver += 1
         with contextlib.redirect_stdout(io.StringIO()):
             self.plies, self.margin, self.why, self.guess = self.v.read_move(
-                self.game, SQMAP, [rc(x) for x in flagged])
+                self.game, SQMAP, [rc(x) for x in flagged],
+                [rc(x) for x in soft_hot], spill,
+                [rc(x) for x in strong])
 
     @property
     def san(self):
@@ -670,3 +672,120 @@ class LightingCompensation(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SpillShadowHidesTheArrival(unittest.TestCase):
+    """The first match's corrections (data/corrections, 2026-11-03): the diff
+    scored the destination clearly (13 to 21 over a threshold of 10) but the
+    spill-shadow discount -- an empty square right behind a piece -- hid it,
+    so e3/e4, Bd3/Be2 and Be7/Bf8/Bd6... tied and nothing was registered."""
+
+    def test_e4_not_e3(self):
+        fen = "rn2kb1r/pp2pp1p/2p2p2/3p1b2/2PP4/1PN5/1P2PPPP/R3KBNR w KQkq - 0 8"
+        r = Reading(fen, ["e4"], ["e2"], looks=6, soft_hot=["e4"],
+                    miss=("e4", "e2", "e1", "f1", "g1", "h1"))
+        self.assertEqual(r.san, "e4")
+
+    def test_bd3_not_be2(self):
+        fen = "rn2kb1r/pp3p2/2p1ppp1/8/2PP4/1PN5/1P4PP/R3KB1R w KQkq - 0 13"
+        r = Reading(fen, ["Bd3"], ["f1"], looks=6, soft_hot=["d3"],
+                    miss=("d3", "f1"))
+        self.assertEqual(r.san, "Bd3")
+
+    def test_be7_not_the_other_bishop_squares(self):
+        fen = "r3k2r/pp1n1p2/2p1p1p1/5p2/1bPP4/3B4/1P2N1PP/R4RK1 b kq - 1 16"
+        r = Reading(fen, ["Be7"], ["b4"], looks=6, soft_hot=["e7"],
+                    miss=("e7", "b4"))
+        self.assertEqual(r.san, "Be7")
+
+    def test_castling_with_the_rook_square_hidden(self):
+        """O-O flagged e1, g1, h1; f1 (behind a piece) was scored 15.9 but discounted."""
+        fen = "rn2kb1r/pp3p2/2p1p1p1/5p2/2PP4/1PNB4/1P4PP/R3K2R w KQkq - 0 14"
+        r = Reading(fen, ["O-O"], ["e1", "g1", "h1"], looks=6, soft_hot=["f1"],
+                    miss=("e1", "g1", "h1"))
+        self.assertEqual(r.san, "O-O")
+
+    def test_a_bare_shadow_still_moves_nothing(self):
+        """The discounted square alone, with nothing flagged outright where a
+        piece left, registers nothing."""
+        r = Reading(START, [], ["h6"], looks=6, soft_hot=["e4"])
+        self.assertIsNone(r.plies)
+
+    def test_the_other_square_is_not_helped(self):
+        """Be2 touches e2, which the diff saw nothing on: not the move."""
+        fen = "rn2kb1r/pp3p2/2p1ppp1/8/2PP4/1PN5/1P4PP/R3KB1R w KQkq - 0 13"
+        r = Reading(fen, ["Bd3"], ["f1"], looks=6, soft_hot=["d3"], miss=("d3", "f1"))
+        self.assertNotEqual(r.san, "Be2")
+
+
+class SpillDirection(unittest.TestCase):
+    """A tall king casts its overhang along the lean direction: leaving f5 and
+    landing on f6 lights g5, h5, g6, h6 -- a move landing on g6 leaves f6
+    unexplained."""
+
+    FEN = "8/8/8/r4K2/6P1/8/1k6/8 w - - 1 54"
+
+    def _score(self, san, flagged, spill):
+        game = chess.Board(self.FEN)
+        before = game.piece_map()
+        hot = frozenset(chess.parse_square(x) for x in flagged)
+        game.push_san(san)
+        return pv.PieceVerifier._fit(game, {}, before, hot, {}, frozenset(),
+                                     frozenset(), spill)[0]
+
+    def test_kf6_is_preferred_over_kg6(self):
+        flagged = ["f5", "f6", "g5", "g6", "h5", "h6"]
+        self.assertGreater(self._score("Kf6", flagged, (1, 0)),
+                           self._score("Kg6", flagged, (1, 0)))
+
+    def test_without_a_direction_nothing_changes(self):
+        """No known lean (overhead camera): every neighbour is excused, as before."""
+        flagged = ["f5", "f6", "g5", "g6", "h5", "h6"]
+        self.assertEqual(self._score("Kg6", flagged, None),
+                         pv.PieceVerifier._fit(
+                             (lambda g: (g.push_san("Kg6"), g)[1])(chess.Board(self.FEN)),
+                             {}, chess.Board(self.FEN).piece_map(),
+                             frozenset(chess.parse_square(x) for x in flagged), {})[0])
+
+    def test_a_flagged_piece_the_move_ignores_costs_more(self):
+        """Kg5 beside a flagged, occupied f5 (a pawn that was captured): Kxf5 explains it."""
+        fen = "8/8/8/5p2/r4K2/1k6/p5P1/R7 w - - 6 51"
+        game = chess.Board(fen)
+        before, hot = game.piece_map(), frozenset(chess.parse_square(x) for x in
+                                                  ["f4", "f5", "g5", "h5"])
+        out = {}
+        for san in ("Kxf5", "Kg5"):
+            g = game.copy()
+            g.push_san(san)
+            out[san] = pv.PieceVerifier._fit(g, {}, before, hot, {}, frozenset(),
+                                             frozenset(), (1, 0))[0]
+        self.assertGreater(out["Kxf5"], out["Kg5"])
+
+
+class ArrivalNeverSeenButDiffClear(unittest.TestCase):
+    """Correction 2026-11-12 (change 166): Bb4 flagged f8 and b4 outright (80
+    and 43 over a threshold of 10) and led by 2.5 (bar 2.0), but the model
+    never saw the bishop on b4, so after the looks ran out nothing was
+    registered and the move had to be fixed by hand."""
+
+    FEN = "rn1qkbnr/ppp2ppp/4p3/3p1b2/2PP4/2N2N2/PP2PPPP/R1BQKB1R b KQkq - 1 4"
+    MISS = ("b4", "f8", "a8", "e8", "a2", "c1")
+
+    def test_bb4_registered_when_looks_are_spent(self):
+        r = Reading(self.FEN, ["Bb4"], ["a4", "b4", "f8"], looks=6, miss=self.MISS,
+                    strong=["a4", "b4", "f8"])
+        self.assertEqual(r.san, "Bb4")
+
+    def test_a_plain_flag_without_strength_is_still_not_enough(self):
+        r = Reading(self.FEN, ["Bb4"], ["a4", "b4", "f8"], looks=6, miss=self.MISS)
+        self.assertIsNone(r.plies)
+
+    def test_not_while_looks_remain(self):
+        r = Reading(self.FEN, ["Bb4"], ["a4", "b4", "f8"], looks=2, miss=self.MISS,
+                    strong=["a4", "b4", "f8"])
+        self.assertIsNone(r.plies)
+
+    def test_a_destination_the_diff_did_not_flag_is_not_taken(self):
+        r = Reading(self.FEN, ["Bb4"], ["a4", "f8"], looks=6, miss=self.MISS,
+                    strong=["a4", "f8"])
+        self.assertNotEqual(r.san, "Bb4")

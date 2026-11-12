@@ -119,6 +119,65 @@ def best_hand(result, shape):
     return score, box
 
 
+GHOST_CONFIRM = 2        # consecutive results that must report a hand before it counts
+GHOST_S = 8.0            # a detection that has not moved this long is checked for life
+GHOST_MOVE_PX = 12.0     # box drift (px, 640x480 canvas) that still counts as "the same box"
+GHOST_PIXEL_DIFF = 2.5   # mean gray change inside the box, over GHOST_S, below which nothing lives there
+
+
+class GhostFilter:
+    """Tells a real hand from a ghost: the landmark model, run at a very low
+    confidence floor (CONF), now and then finds a hand in a chess piece, a
+    reflection or the board's edge -- and the move reading, gated on a hand
+    being over the board, waited for nothing (or the correction log recorded
+    hand_present with no hand in the frame).
+
+    Two cheap tests, neither needing a model:
+     - a hand must be reported by GHOST_CONFIRM results in a row (a ghost is
+       usually a single-frame flicker);
+     - a hand is alive: after GHOST_S seconds on (nearly) the same box, the
+       pixels inside it must have changed. A box that stayed put over pixels
+       that never changed is a piece, not a hand.
+    update() takes the raw detection of one NEW detector result and returns
+    whether it is believed."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.streak = 0
+        self.anchor_box = self.anchor_time = self.anchor_crop = None
+        self.ghost = False
+
+    @staticmethod
+    def _crop(gray, box):
+        x0, y0, x1, y1 = (int(v) for v in box)
+        c = gray[max(0, y0):max(y0 + 1, y1), max(0, x0):max(x0 + 1, x1)]
+        return cv2.resize(c, (24, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+    def update(self, detected, box, frame, now):
+        if not detected or box is None:
+            self.reset()
+            return False
+        self.streak += 1
+        gray = (cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                if frame is not None and frame.ndim == 3 else frame)
+        moved = (self.anchor_box is None
+                 or max(abs(a - b) for a, b in zip(box, self.anchor_box)) > GHOST_MOVE_PX)
+        if moved:                      # a new place: start watching it afresh
+            self.anchor_box, self.anchor_time, self.ghost = tuple(box), now, False
+            self.anchor_crop = self._crop(gray, box) if gray is not None else None
+        elif (not self.ghost and gray is not None and self.anchor_crop is not None
+              and now - self.anchor_time >= GHOST_S):
+            diff = float(np.abs(self._crop(gray, box) - self.anchor_crop).mean())
+            if diff < GHOST_PIXEL_DIFF:
+                self.ghost = True      # same box, same pixels: nothing alive
+            else:                      # it moved a little: alive, check again later
+                self.anchor_time = now
+                self.anchor_crop = self._crop(gray, box)
+        return self.streak >= GHOST_CONFIRM and not self.ghost
+
+
 def draw_result(snapshot, score, box):
     """Debug view: the exact crop just scored, annotated with what was
     (or wasn't) found."""

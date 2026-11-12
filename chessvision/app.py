@@ -124,6 +124,7 @@ from .piece_vision import PieceVerifier
 # Both thresholds get re-measured from the camera noise at calibration.
 STABLE_FRAMES = 8        # still frames before evaluating a change
 MOTION_EPS = 2.0         # mean frame-to-frame diff that counts as motion
+STRONG_FACTOR = 3.0      # a square this many times over the threshold: a piece moved, not the light
 CHANGE_THRESH = 10.0     # mean |diff| vs reference that flags a square
 SMOOTH_FRAMES = 5        # still frames whose median the red squares are computed on
 REF_FRAMES = 10          # stable frames blended into a reference image
@@ -473,6 +474,8 @@ class HandWatcher:
         self.last_result_time = 0.0
         self.last_seen_time = 0.0   # last frame a hand actually scored
         self.ever_seen = False   # a real result has arrived at least once
+        self.ghosts = hw.GhostFilter()   # real hand, or a piece the model took for one
+        self.ghost_count = 0
         self._shms = []
         self.proc = None
 
@@ -531,13 +534,24 @@ class HandWatcher:
         self.meta_arr[0] = self.frame_id
         rid, score, x0, y0, x1, y1 = self.result_arr.tolist()
         now = time.time()
+        believed = getattr(self, "_believed", False)
         if rid != self.last_result_id:
             self.last_result_id = rid
             self.last_result_time = now
             self.ever_seen = True
+            # judge each NEW result once: a flicker or a motionless "hand"
+            # is a ghost and must not gate the move reading
+            seen = score >= HAND_PRESENT_THRESH
+            was = self.ghosts.ghost
+            believed = self.ghosts.update(seen, (x0, y0, x1, y1) if seen else None,
+                                          detect_frame, now)
+            if self.ghosts.ghost and not was:
+                self.ghost_count += 1
+                print("Hand watch: a motionless detection was ignored (ghost hand)")
+            self._believed = believed
         stale = (not self.ever_seen) or (now - self.last_result_time
                                          > HAND_STALE_S)
-        raw_detected = (not stale) and score >= HAND_PRESENT_THRESH
+        raw_detected = (not stale) and score >= HAND_PRESENT_THRESH and believed
         if raw_detected:
             self.last_seen_time = now
         detected = raw_detected or (now - self.last_seen_time < HAND_GRACE_S)
@@ -733,6 +747,22 @@ def shadow_squares(game, sqmap, shift):
             if game.piece_at(behind) is None:
                 out[behind] = sq
     return out
+
+
+def spill_direction(sqmap, shift):
+    """(dfile, drank): which way, in chess squares, a tall piece's overhang
+    falls in the rectified view (away from the camera); None for an
+    overhead camera. read_move() uses it to tell a king's own spill from a
+    second changed square."""
+    mag = float(np.linalg.norm(shift))
+    if mag < SHADOW_MIN_SHIFT:
+        return None
+    ux, uy = shift / mag
+    dr, dc = int(round(uy)), int(round(ux))
+    if (dr, dc) == (0, 0):
+        return None
+    a, b = sqmap[3, 3], sqmap[3 + dr, 3 + dc]
+    return (b % 8 - a % 8, b // 8 - a // 8)
 
 
 def overhang_neighbor(sqmap, shift):
@@ -1182,6 +1212,11 @@ def main():
                    "note": note, "candidate": (candidate[0].uci()
                                                if candidate and candidate[0] else None),
                    "hand_present": bool(hand_present),
+                   "hand_box": (list(map(float, hand_box))
+                                if hand_box is not None else None),
+                   "change_thresh": float(change_thresh),
+                   "box_shift": [float(x) for x in box_shift],
+                   "spill": spill_direction(sqmap, box_shift),
                    "vision_case": _vision_case(verifier, game, sqmap, hot)})
         if kind == "replace":
             game, reference, last_hl, last_move = undo.pop()
@@ -1398,6 +1433,15 @@ def main():
                                 if scores[r, c] * (SHADOW_FACTOR
                                     if sqmap[r, c] in shadows else 1.0)
                                     >= change_thresh])
+                        # Squares the spill-shadow discount alone kept below
+                        # the threshold: an empty square right behind a piece
+                        # is also where a pawn or bishop lands (e4 next to
+                        # d4, Bd3 next to Nc3, Be7 next to f7), so read_move()
+                        # must know the diff saw it clearly.
+                        soft_hot = ([] if scores is None else
+                                    [(r, c) for r in range(8) for c in range(8)
+                                     if scores[r, c] >= change_thresh
+                                     and (r, c) not in hot])
                         # flickering light must not flicker the red squares
                         hot = hot_filter.update(hot) if scores is not None else []
                         # --vision-moves: the image diff above still says
@@ -1431,7 +1475,13 @@ def main():
                                     # one move, or up to three when moves
                                     # were missed
                                     plies, sc, why, guess = verifier.read_move(
-                                        game, sqmap, () if wide else hot)
+                                        game, sqmap, () if wide else hot,
+                                        () if wide else soft_hot,
+                                        spill_direction(sqmap, box_shift),
+                                        () if wide else
+                                        [(r, c) for r, c in hot
+                                         if scores[r, c] >= STRONG_FACTOR
+                                         * change_thresh])
                                     move = plies[0] if plies else None
                             else:
                                 sq_score = {sqmap[rc]: float(scores[rc])

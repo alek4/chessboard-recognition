@@ -53,6 +53,9 @@ ROI_LOOKS = 3         # crop looks before falling back to the whole board
 H_HIT = 1.0           # reward: a square the hypothesis touches did change in the image
 H_EXTRA = 1.5         # penalty: it touches a square that did NOT change (the diff is reliable about "nothing changed there")
 H_UNEXPLAINED = 0.4   # penalty: a square changed that it does not touch
+H_SOFT_HIT = 0.5      # reward: a touched square the diff saw clearly but the spill-shadow discount hid (see app.py)
+H_OCC_UNEXPLAINED = 1.0  # penalty: a square holding a piece changed, outside every spill zone of the move
+SPILL_REACH = 2       # squares a tall piece's overhang covers, along the lean direction
 WEAK_MIN = 0.5        # a best guess below this lead is a coin flip: not registered
 CLEAN_MARGIN = 1.0    # lead enough when the hypothesis contradicts nothing and "no move" does
 CLEAN_MARGIN_2 = 2.0  # ... for several moves
@@ -177,6 +180,48 @@ def neighbours(sq):
         for q in chess.SQUARES:
             _NEIGH[q] = frozenset(chess.SquareSet(chess.BB_KING_ATTACKS[q]))
     return _NEIGH[sq]
+
+
+def spill_zone(touched, spill):
+    """Squares where a moved piece's own overhang may light up the diff: its
+    squares, and SPILL_REACH squares further along the lean direction `spill`
+    ((dfile, drank) in chess squares). Without a direction every neighbour
+    counts, as before. A tall king leaving f5 and landing on f6 lights g5,
+    h5, g6 and h6 as well -- a move that lands on g6 does not explain f6."""
+    zone = set(touched)
+    if not spill or spill == (0, 0):
+        for t in touched:
+            zone |= neighbours(t)
+        return zone
+    for t in touched:
+        f, r = t % 8, t // 8
+        for k in range(1, SPILL_REACH + 1):
+            ff, rr = f + spill[0] * k, r + spill[1] * k
+            if 0 <= ff < 8 and 0 <= rr < 8:
+                zone.add(rr * 8 + ff)
+    return zone
+
+
+def diff_terms(before, pieces, touched, hot_sq, soft_hot, spill):
+    """What the image diff says about a hypothesis: (score, parts). `soft_hot`
+    are squares the diff saw clearly (raw score over the threshold) but that
+    were discounted as the spill shadow of a neighbouring piece: an empty
+    square right behind a piece is exactly where a pawn or bishop lands, and
+    the discount hid e2-e4, Bf1-d3 and Bb4-e7 from the diff. They are not
+    flagged, but a move landing there is no longer penalised for it."""
+    soft_only = (touched & soft_hot) - hot_sq
+    optional = castle_rook_squares(before, pieces, hot_sq)
+    zone = spill_zone(touched, spill)
+    hit = touched & hot_sq
+    extra = (touched - hot_sq - soft_only) - optional
+    unexplained = hot_sq - touched - zone
+    score = (H_HIT * len(hit) + H_SOFT_HIT * len(soft_only)
+             - H_EXTRA * len(extra)
+             - sum(H_OCC_UNEXPLAINED if sq in before else H_UNEXPLAINED
+                   for sq in unexplained))
+    return score, dict(hit=sorted(hit), soft=sorted(soft_only),
+                       touched_unflagged=sorted(extra),
+                       unexplained=sorted(unexplained))
 
 
 def overhang_zone(hot_sq, touched):
@@ -666,7 +711,8 @@ class PieceVerifier:
         return obs
 
     @staticmethod
-    def _fit(position, obs, before, hot_sq, soft, fresh=frozenset()):
+    def _fit(position, obs, before, hot_sq, soft, fresh=frozenset(),
+             soft_hot=frozenset(), spill=None):
         """(score, contradictions) of `position` against the observation.
         Only squares where hypotheses differ move the ranking.
 
@@ -692,7 +738,7 @@ class PieceVerifier:
         # diff's known blind spot -- e2-e4 flagged only e2.
         vis_pieces = pieces
         if hot_sq:
-            zone = overhang_zone(hot_sq, touched)
+            zone = overhang_zone(hot_sq | soft_hot, touched)
             discredited = {sq for sq in touched
                            if sq in pieces and sq not in zone and sq not in fresh}
             if discredited:
@@ -709,15 +755,7 @@ class PieceVerifier:
                 if v is not None:
                     total -= W_STILL * min(2, v["w" if piece.color else "b"])
         if hot_sq:
-            # a flagged square right next to one the move touches is the
-            # piece's shadow or overhang, not a second change
-            near = set()
-            for t in touched:
-                near |= neighbours(t)
-            optional = castle_rook_squares(before, pieces, hot_sq)
-            total += H_HIT * len(touched & hot_sq)
-            total -= H_EXTRA * len((touched - hot_sq) - optional)
-            total -= H_UNEXPLAINED * len(hot_sq - touched - near)
+            total += diff_terms(before, pieces, touched, hot_sq, soft_hot, spill)[0]
         for sq, piece in vis_pieces.items():
             v = obs.get(sq)
             if v is None:
@@ -788,7 +826,8 @@ class PieceVerifier:
         return list(moves[index]) if 0 <= index < len(moves) else None
 
     @staticmethod
-    def _fit_detail(position, obs, before, hot_sq, soft, fresh=frozenset()):
+    def _fit_detail(position, obs, before, hot_sq, soft, fresh=frozenset(),
+                    soft_hot=frozenset(), spill=None):
         """The same score as _fit, itemised (for the report). Returns
         (total, parts) -- the plies' own cost is not included."""
         pieces = position.piece_map()
@@ -806,7 +845,7 @@ class PieceVerifier:
         # diff's known blind spot -- e2-e4 flagged only e2.
         vis_pieces = pieces
         if hot_sq:
-            zone = overhang_zone(hot_sq, touched)
+            zone = overhang_zone(hot_sq | soft_hot, touched)
             discredited = {sq for sq in touched
                            if sq in pieces and sq not in zone and sq not in fresh}
             if discredited:
@@ -853,14 +892,8 @@ class PieceVerifier:
                 vision += W_SOFT if maj in ("?", "w" if piece.color else "b") else -W_SOFT
         diff = 0.0
         if hot_sq:
-            near = set()
-            for t in touched:
-                near |= neighbours(t)
-            optional = castle_rook_squares(before, pieces, hot_sq)
-            parts["unexplained"] = sorted(hot_sq - touched - near)
-            parts["touched_unflagged"] = sorted((touched - hot_sq) - optional)
-            diff = (H_HIT * len(parts["hit"]) - H_EXTRA * len(parts["touched_unflagged"])
-                    - H_UNEXPLAINED * len(parts["unexplained"]))
+            diff, dparts = diff_terms(before, pieces, touched, hot_sq, soft_hot, spill)
+            parts.update(dparts)
         parts["vision"], parts["diff"] = vision, diff
         return vision + diff, parts
 
@@ -927,6 +960,9 @@ class PieceVerifier:
         L.append("diff   : red squares = "
                  + (", ".join(sorted(nm(s) for s in hot_sq))
                     or "none (or too many: the diff is not used)"))
+        if self._soft_hot:
+            L.append("         clear but discounted as spill shadow = "
+                     + ", ".join(sorted(nm(s) for s in self._soft_hot)))
         # what the model sees against what the game expects
         agree, lines, unseen = 0, [], []
         for rc, sq in sqmap.items():
@@ -969,7 +1005,8 @@ class PieceVerifier:
             g = game.copy()
             for m in plies:
                 g.push(m)
-            total, d = self._fit_detail(g, obs, before, hot_sq, soft, self._fresh)
+            total, d = self._fit_detail(g, obs, before, hot_sq, soft, self._fresh,
+                                          self._soft_hot, self._spill)
             real = [m for m in plies if m]
             cost = _cost(len(real), len(plies) > len(real))
             L.append(f"  {n}. {self._san_seq(game, plies):<16} {score:6.1f} = vision "
@@ -985,6 +1022,8 @@ class PieceVerifier:
                 if plies:
                     L.append(f"       touches {[nm(x) for x in d['touched']]}: "
                              f"flagged {[nm(x) for x in d['hit']]}"
+                             + (f", seen but discounted as shadow {[nm(x) for x in d['soft']]}"
+                                if d.get("soft") else "") +
                              f", not flagged {[nm(x) for x in d['touched_unflagged']]}"
                              f", flagged but untouched {[nm(x) for x in d['unexplained']]}")
             if n == 8:
@@ -1088,7 +1127,7 @@ class PieceVerifier:
                     bad.add(sq)
         return bad
 
-    def read_move(self, game, sqmap, hot=()):
+    def read_move(self, game, sqmap, hot=(), soft_hot=(), spill=None, strong=()):
         """Which legal move(s) -- or none -- explain the observed pieces.
 
         Returns (plies, margin, why, guess): `plies` is a list of 1-3 moves
@@ -1115,12 +1154,19 @@ class PieceVerifier:
                                  " needed before reading a move)")
             return None, 0.0, f"pieces: looking ({self.gen_looks}/{MIN_LOOKS})", None
         hot_sq = frozenset(sqmap[rc] for rc in hot)
+        # squares the diff saw clearly but the spill-shadow discount hid, and
+        # the direction a tall piece's overhang falls (dfile, drank)
+        soft_hot = frozenset(sqmap[rc] for rc in soft_hot) - hot_sq
+        self._soft_hot, self._spill = soft_hot, spill
+        # squares the diff saw far above its threshold: a piece really
+        # arrived or left there, which a change of light does not do
+        strong_sq = frozenset(sqmap[rc] for rc in strong)
         exhausted = self.gen_looks >= MAX_LOOKS
         fresh = frozenset(sq for rc, sq in sqmap.items()
                           if self.born.get(rc) == self._generation)
         self._fresh_names = sorted(fresh)
         self._fresh = fresh
-        key = (game.fen(), self._ver, hot_sq, exhausted, self._weak_ok, self._generation)
+        key = (game.fen(), self._ver, hot_sq, soft_hot, strong_sq, spill, exhausted, self._weak_ok, self._generation)
         if self._read_cache is not None and self._read_cache[0] == key:
             self.undecided, result = self._read_cache[1]
             return result
@@ -1128,14 +1174,14 @@ class PieceVerifier:
         soft = {sq: self.votes[rc] for rc, sq in sqmap.items()
                 if rc in self.votes and sum(self.votes[rc].values()) >= 1}
         before = game.piece_map()
-        score, bad = self._fit(game, obs, before, hot_sq, soft, fresh)
+        score, bad = self._fit(game, obs, before, hot_sq, soft, fresh, soft_hot, spill)
         null_bad = bad
         ranked = [(score, bad, (), game.board_fen())]            # nothing moved
         legal = [m for m in game.legal_moves
                  if m.promotion in (None, chess.QUEEN)]          # assume queen
         for m in legal:
             game.push(m)
-            score, bad = self._fit(game, obs, before, hot_sq, soft, fresh)
+            score, bad = self._fit(game, obs, before, hot_sq, soft, fresh, soft_hot, spill)
             ranked.append((score - _cost(1), bad, (m,), game.board_fen()))
             game.pop()
         # "pass, then ONE move": the side to move was out of sync (its own
@@ -1148,7 +1194,7 @@ class PieceVerifier:
                        if m.promotion in (None, chess.QUEEN)]
             for m in flipped:
                 game.push(m)
-                score, bad = self._fit(game, obs, before, hot_sq, soft, fresh)
+                score, bad = self._fit(game, obs, before, hot_sq, soft, fresh, soft_hot, spill)
                 ranked.append((score - _cost(1, True), bad, (skip, m),
                                game.board_fen()))
                 game.pop()
@@ -1179,7 +1225,7 @@ class PieceVerifier:
                     if self._reverses((m, m2)):
                         continue
                     game.push(m2)
-                    score, bad = self._fit(game, obs, before, hot_sq, soft, fresh)
+                    score, bad = self._fit(game, obs, before, hot_sq, soft, fresh, soft_hot, spill)
                     ranked.append((score - _cost(2), bad, (m, m2),
                                    game.board_fen()))
                     game.pop()
@@ -1195,7 +1241,7 @@ class PieceVerifier:
                         if self._reverses((m, m2)):
                             continue
                         game.push(m2)
-                        score, bad = self._fit(game, obs, before, hot_sq, soft, fresh)
+                        score, bad = self._fit(game, obs, before, hot_sq, soft, fresh, soft_hot, spill)
                         ranked.append((score - _cost(2, True), bad,
                                        (skip, m, m2), game.board_fen()))
                         game.pop()
@@ -1220,7 +1266,7 @@ class PieceVerifier:
                         if self._reverses((m, m2, m3)):
                             continue
                         game.push(m3)
-                        score, bad = self._fit(game, obs, before, hot_sq, soft, fresh)
+                        score, bad = self._fit(game, obs, before, hot_sq, soft, fresh, soft_hot, spill)
                         ranked.append((score - _cost(3), bad, (m, m2, m3),
                                        game.board_fen()))
                         game.pop()
@@ -1240,7 +1286,7 @@ class PieceVerifier:
                 g = game.copy()
                 for m in ps:
                     g.push(m)
-                _, d = self._fit_detail(g, obs, before, hot_sq, soft, fresh)
+                _, d = self._fit_detail(g, obs, before, hot_sq, soft, fresh, soft_hot, spill)
                 focus = set(hot_sq) | set(d["touched"])
                 return len([x for x in d["wrong"] + d["extra"] if x in focus])
             clean = bool(plies) and local_bad(plies) == 0 and local_bad(()) > 0
@@ -1266,7 +1312,7 @@ class PieceVerifier:
         diff_certain = False
         if hot_sq and n_real == 1 and len(plies) == 1:
             touched = self._touched(game, plies)
-            diff_certain = (len(touched) >= 3 and touched <= hot_sq
+            diff_certain = (len(touched) >= 3 and touched <= (hot_sq | soft_hot)
                             and len(hot_sq - touched) <= 1 and local_bad(plies) == 0)
             # Out of looks, a capture the diff flagged on both its squares
             # (the victim's square really changed, unlike an empty one) and
@@ -1275,6 +1321,31 @@ class PieceVerifier:
             if (not diff_certain and exhausted and plies[0]
                     and game.is_capture(plies[0]) and touched <= hot_sq
                     and local_bad(plies) == 0):
+                diff_certain = True
+            # Out of looks, a move that clearly LEADS (margin at the bar) and
+            # whose squares the diff saw STRONGLY (several times its threshold,
+            # which a change of light never reaches), while the model
+            # contradicts nothing where the picture changed: the model just
+            # never saw the piece land (a bishop on a distant file).
+            # Registered rather than left for the user to correct by hand.
+            # Without strong evidence (a plain flag) nothing changes.
+            if (not diff_certain and exhausted and plies[0]
+                    and touched <= strong_sq and touched <= hot_sq
+                    and margin >= need
+                    and local_bad(plies) == 0):
+                diff_certain = True
+            # Out of looks, any move whose squares the diff saw clearly (the
+            # arrival possibly only as a discounted spill shadow, a white pawn
+            # on a light square, a king the model cannot find) and the model
+            # contradicts nowhere: registered rather than left for the user to
+            # correct by hand. Only where the discount hid a square (a light
+            # change flags squares outright and stays unaccepted, as before);
+            # the origin must be flagged outright (a piece really left) and
+            # the move must lead, so a bare shadow never moves a piece.
+            if (not diff_certain and exhausted and plies[0]
+                    and touched & soft_hot and touched <= (hot_sq | soft_hot)
+                    and plies[0].from_square in hot_sq
+                    and margin >= WEAK_MIN and local_bad(plies) == 0):
                 diff_certain = True
         usable = (supported or diff_certain) and hot_ok
         # Castling is two gestures, king then rook, with the hand leaving in
