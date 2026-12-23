@@ -27,9 +27,9 @@ sys.path.insert(0, str(ROOT))
 def load():
     try:
         import cv2
-        import chessvision.app as cp
+        import chessvision.diff as cp
     except Exception as e:                             # the GUI stack is not installed
-        raise unittest.SkipTest(f"chess_pieces not importable: {e}")
+        raise unittest.SkipTest(f"diff not importable: {e}")
     from synth import board_image
     return cv2, cp, board_image()
 

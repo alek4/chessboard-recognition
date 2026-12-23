@@ -1,6 +1,6 @@
 """
 Regression tests for the move reading (piece_vision.py) and the diff's
-lighting compensation (chess_pieces.match_exposure).
+lighting compensation (diff.match_exposure).
 
 Every case here was a real failure seen in a game and traced in
 vision_trace.log; the observations are rebuilt from those logs (the votes the
@@ -15,7 +15,6 @@ read its docstring for what the situation was.
 import contextlib
 import io
 import os
-import shutil
 import sys
 import tempfile
 import unittest
@@ -25,6 +24,8 @@ import chess
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from chessvision import move_scoring as ms  # noqa: E402
+from chessvision import piece_mapping as pm  # noqa: E402
 from chessvision import piece_vision as pv  # noqa: E402
 
 # template (row, col) <-> chess square: any bijection will do for the scoring
@@ -80,7 +81,7 @@ class Reading:
 
     @property
     def san(self):
-        return self.v._san_seq(self.game, self.plies) if self.plies else None
+        return ms.san_seq(self.game, self.plies) if self.plies else None
 
     @property
     def state(self):
@@ -219,8 +220,8 @@ class TurnOutOfSync(unittest.TestCase):
         out = chess.Move.from_uci("f6g4")
         back = chess.Move.from_uci("g4f6")
         other = chess.Move.from_uci("g4e5")
-        self.assertTrue(pv.PieceVerifier._reverses((out, chess.Move.from_uci("e2e3"), back)))
-        self.assertFalse(pv.PieceVerifier._reverses((out, other)))
+        self.assertTrue(ms.reverses((out, chess.Move.from_uci("e2e3"), back)))
+        self.assertFalse(ms.reverses((out, other)))
 
     def test_no_round_trip_hypothesis(self):
         """Ng4 e3 Nf6 (knight out and back, leaving the board right and the
@@ -228,7 +229,7 @@ class TurnOutOfSync(unittest.TestCase):
         switched off it is the only cheap way to explain a white-only
         change, so this is where the ban is really exercised."""
         from unittest import mock
-        with mock.patch.object(pv, "PASS_COST", 1e6):
+        with mock.patch.object(ms, "PASS_COST", 1e6):
             r = Reading(self.FEN_ROUND_TRIP, ["e3"], ["e2", "e3"], turn_out_of_sync=True)
         names = [n for n, _, _ in r.v.dbg["rank"]]
         self.assertFalse(any(n.startswith("Ng4") and n.endswith("Nf6") for n in names), names)
@@ -298,8 +299,8 @@ class CaptureWhereTheModelHasNoColour(unittest.TestCase):
         move = game.parse_san("Rxa8")
         soft = {INV_SQ: v for INV_SQ, v in
                 {chess.A8: votes(q=1)}.items()}
-        self.assertTrue(pv.PieceVerifier._supported(game, [move], soft))
-        self.assertFalse(pv.PieceVerifier._supported(game, [move], {chess.A8: votes(b=2)}))
+        self.assertTrue(ms.supported(game, [move], soft))
+        self.assertFalse(ms.supported(game, [move], {chess.A8: votes(b=2)}))
 
 
 class BlindColumn(unittest.TestCase):
@@ -424,9 +425,9 @@ class CastlingInTwoGestures(unittest.TestCase):
 
     def test_a_phantom_next_to_a_square_the_move_touches_is_not_an_arrival(self):
         """d2 is next to e1, but e1 is the king's OWN departure: it excuses nothing."""
-        zone = pv.overhang_zone({chess.E1, chess.G1}, {chess.E1, chess.D2})
+        zone = ms.overhang_zone({chess.E1, chess.G1}, {chess.E1, chess.D2})
         self.assertNotIn(chess.D2, zone)
-        zone_rook = pv.overhang_zone({chess.G1, chess.H1}, {chess.F1, chess.H1})
+        zone_rook = ms.overhang_zone({chess.G1, chess.H1}, {chess.F1, chess.H1})
         self.assertIn(chess.F1, zone_rook)          # Rf1: g1 flagged, untouched, next to f1
 
 
@@ -509,24 +510,74 @@ class PositionMatching(unittest.TestCase):
         self.assertIsNone(v.position_matches(g, SQMAP))
 
 
+class TouchedPiece(unittest.TestCase):
+    """A capture flags only occupied squares, like a piece touched and put
+    back. The model misses a third of the pieces: not having contradicted the
+    game is no proof that nothing moved, or exd5 is absorbed into the
+    reference and never registered."""
+
+    def setUp(self):
+        self.game = chess.Board()
+        for san in ("e4", "d5"):
+            self.game.push_san(san)
+        self.v = pv.PieceVerifier(vision=True)
+        self.v.ready, self.v.gen_looks = True, 2
+        self.hot = [rc("e4"), rc("d5")]
+
+    def seen(self, **squares):
+        self.v.gen_votes = {rc(name): v for name, v in squares.items()}
+        return self.v.still_there(self.game, SQMAP, self.hot)
+
+    def test_a_capture_the_model_missed_is_not_a_touch(self):
+        self.assertFalse(self.seen())
+        self.assertFalse(self.seen(d5=votes(w=1)))
+        self.assertFalse(self.seen(e4=votes(w=2)))
+        self.assertFalse(self.seen(e4=votes(w=2), d5=votes(w=1, b=2)))
+
+    def test_more_looks_are_asked_for_meanwhile(self):
+        self.seen()
+        self.assertTrue(self.v._want_confirm)
+
+    def test_both_pieces_recognised_since_the_change(self):
+        self.assertTrue(self.seen(e4=votes(w=2), d5=votes(b=2)))
+        self.assertFalse(self.v._want_confirm)
+
+    def test_votes_from_before_the_change_do_not_count(self):
+        self.v.votes = votes_of(self.game, n=12)
+        self.assertFalse(self.seen())
+
+    def test_an_undone_reading_is_not_read_again(self):
+        game = chess.Board()
+        self.v.votes = votes_of((lambda b: (b.push_san("e4"), b)[1])(chess.Board()))
+        self.v._ver += 1
+        with contextlib.redirect_stdout(io.StringIO()):
+            plies, *_ = self.v.read_move(game, SQMAP, [rc("e2"), rc("e4")])
+            self.assertEqual([m.uci() for m in plies], ["e2e4"])
+            after = game.copy()
+            after.push(plies[0])
+            plies, *_ = self.v.read_move(game, SQMAP, [rc("e2"), rc("e4")],
+                                         excluded={after.board_fen()})
+        self.assertIsNone(plies)
+
+
 class BaseSquareAssignment(unittest.TestCase):
     LEAN = np.array([0.01, -1.18])
 
     def test_merged_box_is_not_a_piece(self):
         """A box 4 squares tall boxes several pieces together: it votes for none."""
         tall = [("white chess piece", 380, 35, 420, 227)]
-        self.assertEqual(pv.assign_squares(tall, self.LEAN), {})
+        self.assertEqual(pm.assign_squares(tall, self.LEAN), {})
 
     def test_single_piece_is_assigned(self):
         one = [("white chess piece", 380, 150, 420, 230)]
-        self.assertEqual(len(pv.assign_squares(one, self.LEAN)), 1)
+        self.assertEqual(len(pm.assign_squares(one, self.LEAN)), 1)
 
     def test_a_two_square_tall_knight_lands_on_its_own_square(self):
         """The calibration once swapped to 'box centre' on no evidence: the
         knight's box (2 squares tall) then landed one square off, on g3 not f3."""
         knight = [("white chess piece", 296, 101, 329, 190)]
-        by_lean = list(pv.assign_squares(knight, self.LEAN))[0]
-        by_centre = list(pv.assign_squares(knight, self.LEAN, dict(mode="centre")))[0]
+        by_lean = list(pm.assign_squares(knight, self.LEAN))[0]
+        by_centre = list(pm.assign_squares(knight, self.LEAN, dict(mode="centre")))[0]
         self.assertEqual(by_lean, (2, 5))
         self.assertNotEqual(by_centre, by_lean)
 
@@ -548,8 +599,8 @@ class Calibration(unittest.TestCase):
         rng = np.random.default_rng(1)
         boxes = []
         for (r, k), col in self.TRUTH.items():
-            sx = pv.TEMPLATE_MARGIN + (k + .5) * pv.SQUARE
-            sy = pv.TEMPLATE_MARGIN + (r + .5) * pv.SQUARE
+            sx = pm.TEMPLATE_MARGIN + (k + .5) * pm.SQUARE
+            sy = pm.TEMPLATE_MARGIN + (r + .5) * pm.SQUARE
             h = 62 + rng.normal(0, 8)
             vx, vy = offset(sx, sy)
             cx, cy = sx + h * vx, sy + h * vy
@@ -578,16 +629,16 @@ class Calibration(unittest.TestCase):
 
 class Windows(unittest.TestCase):
     def test_compact_change_is_cropped(self):
-        w = pv.roi_window([(1, 4), (2, 5)])
+        w = pm.roi_window([(1, 4), (2, 5)])
         self.assertIsNotNone(w)
         x0, y0, x1, y1 = w[:4]
         self.assertEqual(x1 - x0, y1 - y0)            # square: the model dislikes odd shapes
 
     def test_scattered_change_looks_at_the_whole_board(self):
-        self.assertIsNone(pv.roi_window([(0, 0), (7, 7)]))
+        self.assertIsNone(pm.roi_window([(0, 0), (7, 7)]))
 
     def test_nothing_flagged_no_crop(self):
-        self.assertIsNone(pv.roi_window([]))
+        self.assertIsNone(pm.roi_window([]))
 
 
 class SavedCases(unittest.TestCase):
@@ -596,17 +647,16 @@ class SavedCases(unittest.TestCase):
         v = pv.PieceVerifier(vision=True)
         v._job = (np.full((480, 480, 3), 90, np.uint8), np.zeros((4, 2), np.float32), "x", 0, None)
         v._before_rect = np.full((480, 480, 3), 120, np.uint8)
-        saved_here = pv.VISION_CASES
-        existed = saved_here.exists()
-        with contextlib.redirect_stdout(io.StringIO()):
-            folder = v.save_case(game, SQMAP, [rc("e2"), rc("e4")], "test")
-        try:
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            with (mock.patch.object(pv, "VISION_CASES", Path(d)),
+                  mock.patch.object(pv, "ROOT", Path(d)),
+                  contextlib.redirect_stdout(io.StringIO())):
+                folder = v.save_case(game, SQMAP, [rc("e2"), rc("e4")], "test")
             self.assertEqual(sorted(os.listdir(folder)), ["after.png", "before.png", "case.txt"])
             self.assertIn("e2, e4", (folder / "case.txt").read_text())
-        finally:
-            shutil.rmtree(folder)
-            if not existed and saved_here.exists() and not any(saved_here.iterdir()):
-                saved_here.rmdir()
+            # the date too: cases of different days used to share a name
+            self.assertRegex(folder.name, r"^\d{8}_\d{6}_change")
 
 
 class LightingCompensation(unittest.TestCase):
@@ -617,9 +667,9 @@ class LightingCompensation(unittest.TestCase):
     def setUpClass(cls):
         try:
             import cv2
-            import chessvision.app as cp
+            import chessvision.diff as cp
         except Exception as e:                         # the GUI stack is not installed
-            raise unittest.SkipTest(f"chess_pieces not importable: {e}")
+            raise unittest.SkipTest(f"diff not importable: {e}")
         cls.cv2, cls.cp = cv2, cp
         from synth import board_image
         image = board_image()
@@ -668,9 +718,6 @@ class LightingCompensation(unittest.TestCase):
         moved = {(2, 3), (3, 5)}
         self.assertEqual(self.hot(self.gray, paint=moved), moved)
 
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class SpillShadowHidesTheArrival(unittest.TestCase):
@@ -729,8 +776,7 @@ class SpillDirection(unittest.TestCase):
         before = game.piece_map()
         hot = frozenset(chess.parse_square(x) for x in flagged)
         game.push_san(san)
-        return pv.PieceVerifier._fit(game, {}, before, hot, {}, frozenset(),
-                                     frozenset(), spill)[0]
+        return ms.fit(game, ms.Evidence(before, hot=hot, spill=spill))[0]
 
     def test_kf6_is_preferred_over_kg6(self):
         flagged = ["f5", "f6", "g5", "g6", "h5", "h6"]
@@ -741,10 +787,11 @@ class SpillDirection(unittest.TestCase):
         """No known lean (overhead camera): every neighbour is excused, as before."""
         flagged = ["f5", "f6", "g5", "g6", "h5", "h6"]
         self.assertEqual(self._score("Kg6", flagged, None),
-                         pv.PieceVerifier._fit(
+                         ms.fit(
                              (lambda g: (g.push_san("Kg6"), g)[1])(chess.Board(self.FEN)),
-                             {}, chess.Board(self.FEN).piece_map(),
-                             frozenset(chess.parse_square(x) for x in flagged), {})[0])
+                             ms.Evidence(chess.Board(self.FEN).piece_map(),
+                                         hot=frozenset(chess.parse_square(x)
+                                                       for x in flagged)))[0])
 
     def test_a_flagged_piece_the_move_ignores_costs_more(self):
         """Kg5 beside a flagged, occupied f5 (a pawn that was captured): Kxf5 explains it."""
@@ -756,8 +803,7 @@ class SpillDirection(unittest.TestCase):
         for san in ("Kxf5", "Kg5"):
             g = game.copy()
             g.push_san(san)
-            out[san] = pv.PieceVerifier._fit(g, {}, before, hot, {}, frozenset(),
-                                             frozenset(), (1, 0))[0]
+            out[san] = ms.fit(g, ms.Evidence(before, hot=hot, spill=(1, 0)))[0]
         self.assertGreater(out["Kxf5"], out["Kg5"])
 
 
@@ -788,3 +834,7 @@ class ArrivalNeverSeenButDiffClear(unittest.TestCase):
         r = Reading(self.FEN, ["Bb4"], ["a4", "f8"], looks=6, miss=self.MISS,
                     strong=["a4", "f8"])
         self.assertNotEqual(r.san, "Bb4")
+
+
+if __name__ == "__main__":
+    unittest.main()

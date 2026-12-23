@@ -139,7 +139,7 @@ BUTTONS = [("Edit move", "E", ord("e")), ("Undo", "U", ord("u")),
 
 
 def buttons(height):
-    """[(x0, y0, x1, y1, label, hint, key)] in canvas coordinates: a 2x2 grid
+    """[(x0, y0, x1, y1, label, hint, key)] in canvas coordinates: two columns
     at the bottom of the panel."""
     x0 = TEMPLATE_SIZE + 16
     w = (PANEL_W - 16 * 2 - 10) // 2
@@ -175,7 +175,7 @@ def move_rows(san_list, first_turn_white=True):
 
 def eval_bar(canvas, x0, y, x1, ev):
     """The engine evaluation as a bar, White's share light on the left.
-    ev: {"share": 0..1 or None while thinking, "label", "level", "max_level",
+    ev: {"share": 0..1 or None while thinking, "label", "depth", "max_depth",
     "note"}. Returns the next y."""
     rrect(canvas, x0, y, x1, y + 58, 10, CARD)
     bx0, bx1, by0, by1 = x0 + 12, x1 - 12, y + 12, y + 30
@@ -189,10 +189,10 @@ def eval_bar(canvas, x0, y, x1, ev):
         cv2.line(canvas, (bx0 + (bx1 - bx0) // 2, by0 - 2),
                  (bx0 + (bx1 - bx0) // 2, by1 + 2), MUTED, 1)
     text(canvas, ev["label"], (bx0, y + 50), 0.5, TEXT, 1)
-    right = ev["note"] or f"level {ev['level']}/{ev['max_level']}"
+    right = ev["note"] or f"depth {ev['depth']}/{ev['max_depth']}"
     w = _text_size(right, 0.42)[0]
     text(canvas, right, (bx1 - w, y + 50), 0.42,
-         WARN if ev["note"] else (OK if ev["level"] == ev["max_level"] else MUTED), 1)
+         WARN if ev["note"] else (OK if ev["depth"] >= ev["max_depth"] else MUTED), 1)
     return y + 68
 
 

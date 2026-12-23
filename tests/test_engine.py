@@ -35,7 +35,6 @@ class Mapping(unittest.TestCase):
 class Watcher(unittest.TestCase):
     def setUp(self):
         os.chmod(FAKE, 0o755)
-        eng.STEP_SECONDS = 0.05
         self.w = eng.EvalWatcher(sys.executable + " " + str(FAKE), 12)
         # popen_uci takes a command list: point it at the interpreter + script
         self.w.path = [sys.executable, str(FAKE)]
@@ -44,15 +43,12 @@ class Watcher(unittest.TestCase):
     def tearDown(self):
         self.w.stop()
 
-    def test_ladder_is_cut_at_max_level(self):
-        self.assertEqual(self.w.ladder, [0, 3, 6, 9, 12])
-
     def test_unavailable_without_stockfish(self):
         w = eng.EvalWatcher("/nonexistent/stockfish")
         self.assertFalse(w.enable())
         self.assertIn("not found", w.error)
 
-    def test_climbs_to_the_top_level_and_restarts_on_a_new_position(self):
+    def test_deepens_to_the_top_and_restarts_on_a_new_position(self):
         self.w.enable()
         fen = chess.Board().fen()
         self.w.set_position(fen)

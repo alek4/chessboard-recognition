@@ -9,5 +9,4 @@ weights/
 *.pt
 
 # Everything the program writes or downloads lives in data/
-data/*
-!data/board_template.png
+data/

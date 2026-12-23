@@ -1,0 +1,9 @@
+# Main environment (.venv). LocateAnything has its own: see the README.
+chess>=1.11
+mediapipe>=0.10
+numpy>=2.0
+opencv-contrib-python>=4.10
+
+# --classifier and train_classifier.py only
+timm>=1.0
+torch>=2.5

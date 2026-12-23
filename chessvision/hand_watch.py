@@ -1,23 +1,23 @@
 """
 Watches the ORIGINAL camera stream for a hand/arm and publishes its
-box, in its OWN process: chess_pieces.py stays a light, responsive
+box, in its OWN process: app.py stays a light, responsive
 tracking loop while the one heavy step (an object detector) runs
 elsewhere and never blocks it.
 
 The ORIGINAL frame, not the rectified board crop: a hand reaching in
 from off to the side is cropped and warped by the board rectification,
 which was making it harder to recognize. Whether a detected hand is
-actually relevant (overlapping the board) is for chess_pieces.py to
+actually relevant (overlapping the board) is for app.py to
 decide, since only it knows where the board currently is -- this
 script is a plain "where are the hands in this image" detector with no
 board geometry of its own.
 
-There is no camera here and no sockets: chess_pieces.py owns the
+There is no camera here and no sockets: app.py owns the
 camera, resizes each frame to a fixed canvas, and drops it into a
 shared-memory block together with a frame counter; this script reads
 whatever is newest, scores it, and writes back (processed counter,
 score, box) into another shared-memory block. If this process is slow,
-crashes, or was never started, chess_pieces.py notices the result has
+crashes, or was never started, app.py notices the result has
 gone stale and simply falls back to its own motion-based gating -- the
 hand signal is a bonus, not a dependency.
 
@@ -27,7 +27,7 @@ generic open-vocabulary object detector like the YOLO-World/YOLOE
 approaches tried before it. That's a real trade, not a strict upgrade:
 it only ever finds an actual HAND, so a forearm resting over the board
 with no hand in frame -- which "hand"/"arm" prompted detection used to
-catch -- will not be seen here (chess_pieces.py's motion gate is the
+catch -- will not be seen here (app.py's motion gate is the
 backstop for that case, same as when this detector is unavailable at
 all). What it trades that for: a model trained on hundreds of
 thousands of real hand images beats a zero-shot label match at actually
@@ -43,16 +43,16 @@ joints sit inside the hand's true silhouette, not on its edge. The
 (Left/Right), which only exists once a hand was found at all -- so it
 plays the same role the object detector's box confidence used to.
 
-Not meant to be started by hand: chess_pieces.py launches it as a
+Not meant to be started by hand: app.py launches it as a
 subprocess and tears it down on exit. Running it standalone only makes
-sense while chess_pieces.py is already up (it waits for the shared
+sense while app.py is already up (it waits for the shared
 memory to appear, then gives up).
 
 Opens its own "Hand watch" window showing exactly what it just scored
 -- the resized camera view, with the detected box and confidence drawn
 on top when something is found, UNFILTERED by board relevance (that
-filtering happens in chess_pieces.py, downstream of this). Being its
-own process this costs chess_pieces.py's own loop nothing.
+filtering happens in app.py, downstream of this). Being its
+own process this costs app.py's own loop nothing.
 """
 
 import time
@@ -65,7 +65,7 @@ from .paths import HAND_MODEL
 
 FRAME_SHAPE = (480, 640, 3)   # fixed detection canvas (H, W, 3); the
                               # original camera frame is resized into
-                              # this by chess_pieces.py, whatever the
+                              # this by app.py, whatever the
                               # camera's native resolution is
 SHM_FRAME = "chess_hand_frame"
 SHM_META = "chess_hand_meta"      # int64[2]:   [frame_id, stop]
@@ -81,7 +81,7 @@ NUM_HANDS = 2            # both hands can plausibly be near the board
                          # the other)
 CONF = 0.05              # floor passed to MediaPipe's own detection/
                          # presence/tracking thresholds -- the REAL
-                         # decision is chess_pieces.py's own
+                         # decision is app.py's own
                          # HAND_PRESENT_THRESH downstream; keeping this
                          # low just avoids MediaPipe silently discarding
                          # a weak (but genuine) reading before it can
@@ -196,13 +196,13 @@ def draw_result(snapshot, score, box):
 
 
 def attach(name):
-    """Attaches to a shared-memory block created by chess_pieces.py,
+    """Attaches to a shared-memory block created by app.py,
     waiting for it to appear (this script may start slightly before or
     after the block is created)."""
     for _ in range(ATTACH_RETRIES):
         try:
             shm = shared_memory.SharedMemory(name=name)
-            # chess_pieces.py created it and owns its lifecycle; without
+            # app.py created it and owns its lifecycle; without
             # this, THIS process's own resource_tracker also considers
             # it its responsibility and warns (and double-unlinks) at
             # exit -- a well-known benign quirk of attaching (rather
@@ -212,12 +212,11 @@ def attach(name):
         except FileNotFoundError:
             time.sleep(ATTACH_WAIT_S)
     raise SystemExit(f"shared memory '{name}' never appeared -- "
-                     "start chess_pieces.py first")
+                     "start app.py first")
 
 
 def run():
     import urllib.request
-    from pathlib import Path
 
     import mediapipe as mp
     from mediapipe.tasks import python as mp_python

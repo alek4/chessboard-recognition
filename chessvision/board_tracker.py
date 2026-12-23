@@ -26,7 +26,7 @@ marginal frames much better than re-matching ORB from scratch, which
 remains as periodic anti-drift re-acquisition and as initial acquisition.
 When the lock-on fails, the status says which check failed.
 
-The model is saved to board_template.png and reloaded at startup: on
+The model is saved to data/board_template.png and reloaded at startup: on
 subsequent runs tracking starts immediately. To re-learn, just click 4
 new corners (the model gets overwritten).
 
@@ -35,7 +35,7 @@ the playing area is a perfect square, so the 8x8 lattice is its uniform
 subdivision projected with the tracking homography.
 
 The whole pipeline lives in the BoardTracker class, one call per frame:
-other scripts (chess_pieces.py) reuse it and build on the corners it
+app.py reuses it and build on the corners it
 returns; run standalone, this script just shows the tracking.
 
 Keys: q = quit. The LOCK button at the top right toggles the automatic
@@ -47,7 +47,6 @@ import sys
 
 import cv2
 import numpy as np
-from pathlib import Path
 
 from .camera import open_camera
 from .paths import BOARD_TEMPLATE
@@ -636,9 +635,11 @@ def main():
     cv2.setMouseCallback(WIN, tracker.on_mouse)
 
     while True:
-        ok, frame = cap.read()
-        if not ok:
-            break
+        frame = cap.read()
+        if frame is None:
+            if (cv2.waitKey(30) & 0xFF) == ord("q"):
+                break
+            continue
 
         _, status = tracker.update(frame)
         cv2.putText(frame, status, (10, 25),

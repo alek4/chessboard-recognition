@@ -27,10 +27,10 @@ import chess
 import cv2
 import numpy as np
 
-from .board_tracker import GRID_N, TEMPLATE_MARGIN, TEMPLATE_SIZE
+from .board_tracker import GRID_N, TEMPLATE_MARGIN
+from .geometry import SQUARE
 from .paths import CORRECTIONS, VISION_TRACE
 
-SQUARE = (TEMPLATE_SIZE - 2 * TEMPLATE_MARGIN) / GRID_N
 TRACE_TAIL_LINES = 400
 
 EDIT_FROM = (255, 0, 255)    # BGR, the square the piece left
@@ -167,7 +167,7 @@ def save_correction(*, kind, move, game, before, replaced, raw, rect, entry,
     raw/rect  camera frame and rectified board now (BGR, may be None)
     entry     (raw, rect) from when the edit mode was entered, or None
     scores    per-square diff scores against the reference (8x8) or None
-    hot       template squares the diff flags now
+    hot       template squares the diff flagged when the mode was entered
     Returns the folder."""
     folder = CORRECTIONS / time.strftime("%Y%m%d_%H%M%S")
     folder.mkdir(parents=True, exist_ok=True)
@@ -186,6 +186,7 @@ def save_correction(*, kind, move, game, before, replaced, raw, rect, entry,
     names = lambda squares: sorted(chess.square_name(sqmap[rc]) for rc in squares)
     case = {
         "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "clean_board": True,          # board_*.png carry no overlay (older ones do)
         "kind": kind,
         "correct_move": {"uci": move.uci(), "san": before.san(move)},
         "replaced_move": ({"uci": replaced.uci(),

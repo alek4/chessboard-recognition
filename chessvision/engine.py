@@ -6,11 +6,11 @@ search thread) and a small worker thread talks to it; the main loop and the
 vision models never wait for it: `set_position()` and `result()` only touch a
 lock.
 
-For each new position the worker starts at a low engine level (a quick,
-rough number) and, as long as the position does not change, climbs the ladder
-one level at a time up to `max_level`, publishing the evaluation after every
-step. A new position restarts the climb from the bottom. The "level" is
-Stockfish's Skill Level (0-20).
+Each position gets one full-strength search that deepens for as long as the
+position stays on the board, up to `max_depth`; every depth reached is
+published, so a rough number is there at once and only gets better. (Not a
+ladder of Skill Levels: those make Stockfish PLAY worse, picking weaker moves
+on purpose, and the score of a weaker move can be plain wrong.)
 """
 import math
 import os
@@ -20,9 +20,8 @@ import threading
 import chess
 import chess.engine
 
-LEVELS = (0, 3, 6, 9, 12, 15, 18, 20)     # the ladder, cut at max_level
-STEP_SECONDS = 0.35                        # search time of each level
-MATE_CP = 10000
+MAX_DEPTH = 24
+MAX_SECONDS = 60.0       # give up deepening a position after this long
 
 
 def find_stockfish(path=None):
@@ -47,10 +46,9 @@ def label(cp, mate=None):
 
 
 class EvalWatcher:
-    def __init__(self, path=None, max_level=20):
+    def __init__(self, path=None, max_depth=MAX_DEPTH):
         self.path = find_stockfish(path)
-        self.max_level = max(0, min(20, int(max_level)))
-        self.ladder = [l for l in LEVELS if l < self.max_level] + [self.max_level]
+        self.max_depth = max(1, int(max_depth))
         self.available = self.path is not None
         self.enabled = False
         self.error = ""
@@ -59,7 +57,8 @@ class EvalWatcher:
         self._thread = None
         self._stopper = threading.Event()
         self._fen = None                   # the position wanted
-        self._result = None                # (fen, level, cp, mate)
+        self._result = None                # (fen, depth, cp, mate)
+        self._analysis = None              # the search in progress, to interrupt it
 
     # -- main-loop side (never blocks) ---------------------------------
 
@@ -77,7 +76,7 @@ class EvalWatcher:
         elif not on and self.enabled:
             self.enabled, self.error = False, ""
             self._stopper.set()            # the thread closes the engine and ends
-            self._wake.set()
+            self._interrupt()
             self._thread = None
             with self._lock:
                 self._result = None
@@ -93,10 +92,21 @@ class EvalWatcher:
             if fen == self._fen:
                 return
             self._fen = fen
+        self._interrupt()
+
+    def _interrupt(self):
+        """Ends the current search: there is something else to do."""
+        with self._lock:
+            analysis = self._analysis
+        if analysis is not None:
+            try:
+                analysis.stop()
+            except chess.engine.EngineError:
+                pass                       # the engine is gone: _run reports it
         self._wake.set()
 
     def result(self, fen):
-        """(level, cp, mate) for `fen`, or None while nothing is known yet
+        """(depth, cp, mate) for `fen`, or None while nothing is known yet
         (an evaluation of another position is never returned)."""
         with self._lock:
             r = self._result
@@ -125,35 +135,21 @@ class EvalWatcher:
             self.error = f"stockfish failed to start: {e}"
             self.enabled = False
             return
+        done = None                        # the position already searched
         try:
-            level_idx, fen = 0, None
             while not stopper.is_set():
                 with self._lock:
-                    wanted = self._fen
-                if wanted is None:
-                    self._wake.wait(0.2)
-                    self._wake.clear()
-                    continue
-                if wanted != fen:
-                    fen, level_idx = wanted, 0
-                if level_idx >= len(self.ladder):
-                    self._wake.wait(0.5)    # at the top: idle until a new position
+                    fen = self._fen
+                if fen is None or fen == done:
+                    self._wake.wait(0.5)
                     self._wake.clear()
                     continue
                 board = chess.Board(fen)
                 if board.is_game_over():
-                    self._publish(fen, self.max_level, board)
-                    level_idx = len(self.ladder)
-                    continue
-                level = self.ladder[level_idx]
-                engine.configure({"Skill Level": level})
-                info = engine.analyse(board, chess.engine.Limit(time=STEP_SECONDS))
-                with self._lock:
-                    if self._fen != fen:    # moved on while thinking: drop it
-                        continue
-                score = info["score"].white()
-                self._set(fen, level, score.score(), score.mate())
-                level_idx += 1
+                    self._publish_result(fen, board)
+                else:
+                    self._search(engine, fen, board, stopper)
+                done = fen
         except Exception as e:
             self.error = f"stockfish stopped: {e}"
         finally:
@@ -162,12 +158,30 @@ class EvalWatcher:
             except Exception:
                 pass
 
-    def _publish(self, fen, level, board):
-        if board.is_checkmate():
-            self._set(fen, level, None, -1 if board.turn else 1)
-        else:
-            self._set(fen, level, 0, None)
+    def _search(self, engine, fen, board, stopper):
+        limit = chess.engine.Limit(depth=self.max_depth, time=MAX_SECONDS)
+        with engine.analysis(board, limit) as analysis:
+            with self._lock:
+                self._analysis = analysis
+            try:
+                for info in analysis:
+                    if stopper.is_set() or self._fen != fen:
+                        break              # moved on while thinking
+                    if ("score" not in info or "depth" not in info
+                            or info.get("lowerbound") or info.get("upperbound")):
+                        continue           # not a finished depth
+                    score = info["score"].white()
+                    self._set(fen, info["depth"], score.score(), score.mate())
+            finally:
+                with self._lock:
+                    self._analysis = None
 
-    def _set(self, fen, level, cp, mate):
+    def _publish_result(self, fen, board):
+        if board.is_checkmate():
+            self._set(fen, self.max_depth, None, -1 if board.turn else 1)
+        else:
+            self._set(fen, self.max_depth, 0, None)
+
+    def _set(self, fen, depth, cp, mate):
         with self._lock:
-            self._result = (fen, level, cp, mate)
+            self._result = (fen, depth, cp, mate)
