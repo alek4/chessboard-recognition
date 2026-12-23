@@ -354,6 +354,7 @@ class PieceVerifier:
         self._ver = 0             # bumped whenever the votes change
         self._read_cache = None   # (key, result) of the last read_move
         self._reported_gen = -1
+        self.leftover = False     # the last take was only the start of the best hypothesis
         self._weak_ok = True      # a best guess may be registered (once per change)
         # what the debug view shows
         self.last_boxes = []      # boxes of the last look, in rectified px
@@ -1077,7 +1078,7 @@ class PieceVerifier:
                     return False
         return True
 
-    def position_matches(self, game, sqmap):
+    def position_matches(self, game, sqmap, min_recall=0.4):
         """Is the board, as the model sees it, the game's position?
         True / False, or None while there are not enough looks yet (and
         more are asked for). Used to tell a change of light from a move."""
@@ -1085,7 +1086,7 @@ class PieceVerifier:
             self.undecided = True
             return None
         seen, expected, extra, wrong = compare(game, sqmap, self.state, self.votes)
-        return not extra and not wrong and seen >= 0.4 * expected
+        return not extra and not wrong and seen >= min_recall * expected
 
     def save_case(self, game, sqmap, hot, note):
         """Keep a move the system could not settle, or that was registered by
@@ -1111,7 +1112,8 @@ class PieceVerifier:
         """A move was just registered: until the board physically changes
         again, only a clear reading may register another one (a weak guess
         is allowed once per change, so a wrong guess cannot snowball)."""
-        self._weak_ok = False
+        self._weak_ok = self.leftover
+        self.leftover = False
 
     def _discrepancy(self, game, obs, hot_sq):
         """Squares where the board in front of us disagrees with `game`."""
@@ -1373,6 +1375,10 @@ class PieceVerifier:
             undecided, take = True, ()
         if take and take != plies:
             margin = 0.0
+        # The best hypothesis was longer than what is registered (Nc3 Bb4,
+        # only Nc3 usable): the rest is still on the board and must stay
+        # readable (see committed(), and the app's partial reference).
+        self.leftover = bool(take) and len(plies) > len(take) and tuple(plies[:len(take)]) == tuple(take)
         self.dbg.update(
             margin=margin, need=need, best=tuple(plies), taken=tuple(take or ()),
             state=("clear: registering" if take and margin >= need else

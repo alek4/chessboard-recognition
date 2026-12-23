@@ -621,9 +621,8 @@ class LightingCompensation(unittest.TestCase):
         except Exception as e:                         # the GUI stack is not installed
             raise unittest.SkipTest(f"chess_pieces not importable: {e}")
         cls.cv2, cls.cp = cv2, cp
-        image = cv2.imread(str(__import__("chessvision.paths", fromlist=["x"]).BOARD_TEMPLATE))
-        if image is None:
-            raise unittest.SkipTest("board_template.png not found")
+        from synth import board_image
+        image = board_image()
         cls.gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32)
         cls.ref = cp.prep(image)
 

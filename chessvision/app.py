@@ -107,6 +107,7 @@ import cv2
 import numpy as np
 
 from . import hand_watch as hw
+from .engine import EvalWatcher, label as eval_label, white_share
 from .correction import (EDIT_FROM, EDIT_TO, MoveEditor, frame_to_rc, pixel_to_rc,
                          resolve_move, save_correction)
 from . import ui
@@ -133,6 +134,32 @@ CAL_FRAMES = 20          # frames accumulated during calibration
 # A change touching too many squares at once is treated as occlusion
 # (an arm over the board), not as a move.
 MAX_HOT = 6              # more changed squares than this = hand/occlusion
+# Squares far weaker than the strongest one are spill, a hand's edge or
+# light, not part of the move: they are dropped before MAX_HOT is applied.
+HOT_RELATIVE = 0.25
+# A nudged piece (touched, put back) is only forgiven when the model sees
+# at least this share of the game's pieces, exactly where the game has them.
+NUDGE_RECALL = 0.7
+
+
+def prune_hot(hot, scores):
+    """Keep the squares of `hot` that score at least HOT_RELATIVE of the
+    strongest one. A real move (castling: e8 90, g8 110, f8 41, h8 41)
+    stands far above light and hand spill (11-14), which would otherwise
+    push the count over MAX_HOT and make the diff be ignored."""
+    if not hot:
+        return list(hot)
+    top = max(float(scores[rc]) for rc in hot)
+    return [rc for rc in hot if float(scores[rc]) >= HOT_RELATIVE * top]
+
+
+def is_nudge(game, sqmap, hot):
+    """Every flagged square holds a piece in the game: nothing can have
+    arrived, so a still-matching position means a piece was only touched."""
+    if not hot:
+        return False
+    occupied = game.piece_map()
+    return all(sqmap[rc] in occupied for rc in hot)
 
 # One-shot orientation detection on the starting position (armies axis
 # + which side is white), same idea as before but used only once. Same
@@ -1121,6 +1148,14 @@ def main():
     if "--verify" in sys.argv or vision_moves:
         verifier.start()
     last_alarm = ()                       # last piece-check alarm printed
+    # Evaluation bar (engine.py): Stockfish on its own core, low priority.
+    # --stockfish=PATH, --eval-level=N (top engine level, default 20),
+    # --no-eval starts with the bar off; B toggles it.
+    arg = lambda name, default=None: next(
+        (a.split("=", 1)[1] for a in sys.argv if a.startswith(name + "=")), default)
+    evaluator = EvalWatcher(arg("--stockfish"), int(arg("--eval-level", 20)))
+    if "--no-eval" not in sys.argv:
+        evaluator.enable()
 
     cal_shots = None                      # frames accumulated by calibration
     game = None                           # chess.Board() once calibrated
@@ -1226,6 +1261,17 @@ def main():
         print(f"Edit move: {note} (evidence: {folder.relative_to(ROOT)})")
         return True
 
+    def shown_game():
+        """The position drawn on the board: while editing, the one BEFORE the
+        last registered move (the move being fixed is not on the board)."""
+        if editor.active and undo and game.move_stack:
+            return undo[-1][0]
+        return game
+
+    editor.valid_src = lambda rc: (
+        game is not None and sqmap is not None
+        and shown_game().piece_at(sqmap[rc]) is not None)
+
     cv2.namedWindow(WIN)
     cv2.namedWindow(WIN_BOARD)
 
@@ -1244,11 +1290,26 @@ def main():
             return
         editor.mouse(event, pixel_to_rc(x, y))
 
+    def eval_info():
+        """The evaluation bar for the panel (None: bar off)."""
+        if not evaluator.enabled and not evaluator.error:
+            return None
+        if game is None or not evaluator.enabled:
+            return {"share": None, "label": "--", "level": 0,
+                    "max_level": evaluator.max_level, "note": evaluator.error}
+        r = evaluator.result(game.fen())
+        if r is None:
+            return {"share": None, "label": "...", "level": 0,
+                    "max_level": evaluator.max_level, "note": evaluator.error}
+        level, cp, mate = r
+        return {"share": white_share(cp, mate), "label": eval_label(cp, mate),
+                "level": level, "max_level": evaluator.max_level, "note": ""}
+
     def panel_info():
         """What the side panel shows, from the state of the loop."""
         nonlocal san_cache
         if game is None:
-            return {"game": False, "editing": editor.active, "note": note,
+            return {"eval": eval_info(), "game": False, "editing": editor.active, "note": note,
                     "moves": [], "edit_hint": editor.status(), "over": "",
                     "white_to_move": True, "state": "", "state_color": ui.MUTED}
         if san_cache[0] != len(game.move_stack) or san_cache[2] != game.board_fen():
@@ -1263,7 +1324,7 @@ def main():
             state, color = "board moving", ui.WARN
         else:
             state, color = "watching", ui.OK
-        return {"game": True, "white_to_move": game.turn, "state": state,
+        return {"eval": eval_info(), "game": True, "white_to_move": game.turn, "state": state,
                 "state_color": color, "note": note, "moves": san_cache[1],
                 "editing": editor.active, "edit_hint": editor.status(),
                 "over": f"Game over {game.result()}" if game.is_game_over() else ""}
@@ -1463,13 +1524,29 @@ def main():
                                 # the light is all that changed: the
                                 # reference image is refreshed.
                                 wide = len(hot) > MAX_HOT
-                                if wide and verifier.position_matches(game, sqmap):
+                                if wide:
+                                    pruned = prune_hot(hot, scores)
+                                    if len(pruned) <= MAX_HOT:
+                                        hot = pruned
+                                        soft_hot = [rc for rc in soft_hot
+                                                    if rc in pruned]
+                                        wide = False
+                                nudge = (not wide and is_nudge(game, sqmap, hot)
+                                         and verifier.position_matches(
+                                             game, sqmap, NUDGE_RECALL))
+                                if nudge or (wide and
+                                             verifier.position_matches(game, sqmap)):
                                     reference = (np.median(np.stack(recent),
                                                            axis=0)
                                                  if recent else g)
                                     print(f"Lighting changed ({len(hot)} "
-                                          "squares): reference refreshed")
-                                    why = "lighting changed: reference refreshed"
+                                          "squares): reference refreshed"
+                                          if not nudge else
+                                          f"Piece touched ({len(hot)} squares), "
+                                          "position unchanged: reference refreshed")
+                                    why = ("piece touched: reference refreshed"
+                                           if nudge else
+                                           "lighting changed: reference refreshed")
                                     move, sc, guess = None, 0.0, None
                                 else:
                                     # one move, or up to three when moves
@@ -1527,8 +1604,25 @@ def main():
                             else:
                                 # A move found is a move played: no waiting
                                 # for the same reading to repeat.
+                                old_ref = reference
+                                partial = use_vision and verifier.leftover
+                                touched = set()
                                 for m in (plies if use_vision else [move]):
+                                    if m:
+                                        touched |= set(move_squares(game, m))
                                     commit(m, sc)
+                                if partial:
+                                    # Only the start of the best reading was
+                                    # registered (Nc3 of "Nc3 Bb4"): the rest
+                                    # is already on the board, so the new
+                                    # reference may only absorb the squares
+                                    # of the registered moves -- else the
+                                    # diff never flags the leftover move.
+                                    merged = old_ref.copy()
+                                    for sq in touched:
+                                        bx = boxes[inv_map[sq]]
+                                        merged[bx] = reference[bx]
+                                    reference = merged
                         elif use_vision:
                             note = ""      # nothing flagged: nothing to explain
 
@@ -1542,7 +1636,7 @@ def main():
                         game_status += f" | {note}"
                     if game.is_game_over():
                         game_status = f"game over ({game.result()})"
-                    labels = piece_labels(game, sqmap)
+                    labels = piece_labels(shown_game(), sqmap)
 
                     if verifier.available:
                         gate = ("hand over board" if hand_present
@@ -1569,7 +1663,8 @@ def main():
 
                 H = board_homography(corners)
                 tpl_from_frame = np.linalg.inv(H)
-                shown_hl = list(last_hl) + editor.highlights()
+                shown_hl = ([] if shown_game() is not game else list(last_hl)) \
+                    + editor.highlights()
                 view = rect.copy()
                 draw_board_view(view, labels, hot, boxes, shown_hl)
                 if hand_box is not None:
@@ -1605,6 +1700,12 @@ def main():
                     print("Edit move: ON -- drag or click the move's squares")
                 else:
                     print("Edit move: off")
+            elif key == ord("b"):
+                if evaluator.toggle():
+                    print("Eval bar: ON")
+                else:
+                    print("Eval bar: off" + (f" ({evaluator.error})"
+                                             if evaluator.error else ""))
             elif key == 27 and editor.active:
                 editor.toggle(False)
                 print("Edit move: off")
@@ -1658,12 +1759,16 @@ def main():
                 inv_map = {sq: rc for rc, sq in sqmap.items()}
                 print("White/black side swapped")
 
+            if game is not None:
+                evaluator.set_position(game.fen())
+
             if editor.active:
                 chosen = editor.take()
                 if chosen and corners is not None and apply_correction(*chosen):
                     editor.toggle(False)
 
     finally:
+        evaluator.stop()
         hand.stop()
         verifier.stop()
         cap.release()

@@ -65,6 +65,7 @@ class MoveEditor:
         self.hover = None        # square under the mouse
         self.result = None       # (from_rc, to_rc) once chosen
         self._down = None        # square where the left button went down
+        self.valid_src = None    # rc -> bool: may a move start on this square?
 
     def toggle(self, on=None):
         self.active = (not self.active) if on is None else on
@@ -85,13 +86,16 @@ class MoveEditor:
             self.cancel()
         elif event == cv2.EVENT_LBUTTONDOWN and rc is not None:
             if self.src is None:
+                if self.valid_src is not None and not self.valid_src(rc):
+                    return                    # nothing to move on an empty square
                 self.src, self._down = rc, rc
             elif rc == self.src:
                 self.src, self._down = None, None     # click again: deselect
             else:
                 self._finish(self.src, rc)
         elif event == cv2.EVENT_LBUTTONUP:
-            if self._down is not None and rc is not None and rc != self._down:
+            if (self._down is not None and self.src == self._down
+                    and rc is not None and rc != self._down):
                 self._finish(self._down, rc)           # a drag
             self._down = None
 
@@ -123,9 +127,11 @@ class MoveEditor:
 
 def resolve_move(game, history, from_sq, to_sq):
     """What do the two squares mean? `history` is the list of positions before
-    each registered move (oldest first). Returns ("add", move) when the move is
-    legal now, ("replace", move) when it is legal only in the position before
-    the last registered move (which was wrong), or None."""
+    each registered move (oldest first). While editing, the board shows the
+    position BEFORE the last registered move, so that one is tried first:
+    ("replace", move) when the move is legal there (the last move was wrong),
+    ("add", move) when it is legal only in the current position (a move that
+    was never registered), or None."""
     def find(board):
         piece = board.piece_at(from_sq)
         promo = (chess.QUEEN if piece and piece.piece_type == chess.PAWN
@@ -133,13 +139,13 @@ def resolve_move(game, history, from_sq, to_sq):
         move = chess.Move(from_sq, to_sq, promotion=promo)
         return move if move in board.legal_moves else None
 
-    move = find(game)
-    if move:
-        return "add", move
     if history and game.move_stack:
         move = find(history[-1])
         if move:
             return "replace", move
+    move = find(game)
+    if move:
+        return "add", move
     return None
 
 

@@ -134,7 +134,8 @@ def status_bar(frame, track_status, game_status, editing=False):
 # -------------------------------------------------------------------- panel
 
 BUTTONS = [("Edit move", "E", ord("e")), ("Undo", "U", ord("u")),
-           ("Calibrate", "S", ord("s")), ("Look again", "V", ord("v"))]
+           ("Calibrate", "S", ord("s")), ("Look again", "V", ord("v")),
+           ("Eval bar", "B", ord("b"))]
 
 
 def buttons(height):
@@ -142,7 +143,8 @@ def buttons(height):
     at the bottom of the panel."""
     x0 = TEMPLATE_SIZE + 16
     w = (PANEL_W - 16 * 2 - 10) // 2
-    top = height - 2 * 40 - 10 - 14
+    rows = (len(BUTTONS) + 1) // 2
+    top = height - rows * 40 - (rows - 1) * 10 - 14
     out = []
     for i, (label, hint, key) in enumerate(BUTTONS):
         bx = x0 + (i % 2) * (w + 10)
@@ -169,6 +171,29 @@ def move_rows(san_list, first_turn_white=True):
         rows.append(f"{n}. {san_list[i]}  " + (san_list[i + 1] if i + 1 < len(san_list) else ""))
         i, n = i + 2, n + 1
     return rows
+
+
+def eval_bar(canvas, x0, y, x1, ev):
+    """The engine evaluation as a bar, White's share light on the left.
+    ev: {"share": 0..1 or None while thinking, "label", "level", "max_level",
+    "note"}. Returns the next y."""
+    rrect(canvas, x0, y, x1, y + 58, 10, CARD)
+    bx0, bx1, by0, by1 = x0 + 12, x1 - 12, y + 12, y + 30
+    rrect(canvas, bx0, by0, bx1, by1, 6, (44, 40, 38))
+    if ev["share"] is not None:
+        split = bx0 + int((bx1 - bx0) * ev["share"])
+        if split > bx0 + 6:
+            rrect(canvas, bx0, by0, split, by1, 6, (236, 236, 236))
+            cv2.rectangle(canvas, (max(bx0 + 6, split - 6), by0), (split, by1),
+                          (236, 236, 236), -1)
+        cv2.line(canvas, (bx0 + (bx1 - bx0) // 2, by0 - 2),
+                 (bx0 + (bx1 - bx0) // 2, by1 + 2), MUTED, 1)
+    text(canvas, ev["label"], (bx0, y + 50), 0.5, TEXT, 1)
+    right = ev["note"] or f"level {ev['level']}/{ev['max_level']}"
+    w = _text_size(right, 0.42)[0]
+    text(canvas, right, (bx1 - w, y + 50), 0.42,
+         WARN if ev["note"] else (OK if ev["level"] == ev["max_level"] else MUTED), 1)
+    return y + 68
 
 
 def compose(board_view, info):
@@ -212,6 +237,10 @@ def compose(board_view, info):
         text(canvas, fit(info["note"], 0.45, x1 - x0 - 24), (x0 + 12, y + 22), 0.45, WARN)
         y += 44
 
+    ev = info.get("eval")
+    if ev is not None:
+        y = eval_bar(canvas, x0, y, x1, ev)
+
     # move list
     btn_top = buttons(h)[0][1]
     text(canvas, "MOVES", (x0, y + 14), 0.45, MUTED, 1)
@@ -228,7 +257,8 @@ def compose(board_view, info):
         text(canvas, "no moves yet", (x0 + 12, y + 22), 0.5, MUTED)
 
     for bx0, by0, bx1, by1, label, hint, key in buttons(h):
-        on = info["editing"] and key == ord("e")
+        on = ((info["editing"] and key == ord("e"))
+              or (info.get("eval") is not None and key == ord("b")))
         rrect(canvas, bx0, by0, bx1, by1, 10, ACCENT if on else CARD_HI)
         text(canvas, label, (bx0 + 12, by0 + 25), 0.5, BG if on else TEXT, 1)
         hw = _text_size(hint, 0.42)[0]

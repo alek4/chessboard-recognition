@@ -1,11 +1,14 @@
 """The hand gate must not be held by a ghost: a one-frame flicker, or a
 "hand" that sits on one box over pixels that never change (a chess piece).
 Run: .venv/bin/python -m unittest discover -s tests"""
+import sys
 import unittest
+from pathlib import Path
 
 import numpy as np
 
-from chessvision import hand_watch as hw
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from chessvision import hand_watch as hw   # noqa: E402
 
 BOX = (100.0, 100.0, 200.0, 220.0)
 
